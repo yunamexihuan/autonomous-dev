@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## v0.2-open — 2026-12-01 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.2 (base `local_runner`
+  `6301f78`, 2 commits past v0.1 base `38a2625`):
+  `20d3aac` Problem Solver iterates blocked tasks instead of LIMIT 1;
+  `6301f78` env-recovery guard + append-only acceptance evidence
+  (DB v11, `task_evidence` table).
+- Added: `test_evidence_chain.py` (new),
+  `knowledge/faults/d5-deadlock-env-guard-evidence-chain-20261201.md`
+  (D5 root cause, T0 deadlock chain, env-guard fix, evidence chain).
+- Public-release review for this sync (2026-12-01): scanned the synced
+  diff for machine IDs, account names, emails, Drive IDs, API keys and
+  tokens — 0 blockers found. No new redactions needed beyond the v0.1
+  set. Excluded as before: real state snapshot, private internal
+  report, private Git history, pipeline `GOAL.md`.
+- Regression tests: 314/314 (3 new env-guard, 5 new evidence-chain).
+
+## v0.1-open — 2026-12-01 (public research version)
 ## v0.1-open — 2026-12-01 (public research version)
 
 - License: MIT (`LICENSE`, added 2026-12-01).

@@ -311,4 +311,35 @@ def connect():
         except Exception:
             db.rollback()
             raise
+    if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+                # Acceptance evidence chain (2026-12-01 D5 follow-up):
+                # one append-only row per verify/acceptance attempt so
+                # history is never overwritten by a later attempt. Each
+                # row carries the task, the attempt, the base/commit
+                # SHAs and the acceptance run id, plus start/end time,
+                # the full exit code, and stdout/stderr tails saved
+                # separately -- so a failure can be traced to its task
+                # and execution environment directly. tasks.last_evidence
+                # keeps holding the latest attempt for backward compat.
+                db.execute("""CREATE TABLE IF NOT EXISTS task_evidence(
+                  id INTEGER PRIMARY KEY, task_id TEXT NOT NULL,
+                  attempt_id TEXT NOT NULL, project_id INTEGER,
+                  stage TEXT, command TEXT, base_sha TEXT,
+                  commit_sha TEXT, acceptance_id TEXT,
+                  exit_code INTEGER, timeout INTEGER DEFAULT 0,
+                  started_at TEXT, ended_at TEXT,
+                  stdout_tail TEXT, stderr_tail TEXT,
+                  created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_evidence_task "
+                           "ON task_evidence(task_id, id)")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_evidence_attempt "
+                           "ON task_evidence(attempt_id)")
+                db.execute("PRAGMA user_version=11")
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
     return db

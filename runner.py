@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -398,13 +399,52 @@ def _log_tail(path, start_offset, lines=15):
         return []
 
 
+def _verify_log_header(path, task_id, attempt_id, started_at):
+    """One attribution line at the head of a verify run's log output,
+    so the raw append-only verify.log can be traced to its task and
+    attempt (2026-12-01 D5 follow-up). Best effort: a logging failure
+    must never break the verify itself.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as log:
+            log.write(f"=== verify task={task_id} attempt={attempt_id} "
+                      f"started_at={started_at} ===\n")
+    except OSError:
+        pass
+
+
 def persist_task_evidence(db, task_id, evidence):
     """Persist failure evidence to the DB *before* any rollback (P0-02 R9).
     The working tree may be rolled back afterwards; the DB record survives.
     Evidence is redacted at write time (log lines are redacted at capture,
-    and redact() is applied again here for defence in depth)."""
+    and redact() is applied again here for defence in depth).
+
+    2026-12-01 D5 follow-up: every attempt also appends one row to
+    task_evidence (never overwritten), carrying task_id, attempt_id,
+    base/commit SHAs, acceptance_id, start/end time, the full exit
+    code, and stdout/stderr tails separately. tasks.last_evidence
+    keeps the latest attempt for backward compat.
+    """
     db.execute("UPDATE tasks SET last_evidence=? WHERE id=?",
                (json.dumps(evidence, ensure_ascii=False), task_id))
+    row = db.execute("SELECT project_id, base_sha FROM tasks WHERE id=?",
+                     (task_id,)).fetchone()
+    project_id = row["project_id"] if row else None
+    base_sha = evidence.get("base_sha") or (row["base_sha"] if row else None)
+    attempt_id = evidence.get("attempt_id") or uuid.uuid4().hex[:12]
+    ended_at = evidence.get("ts") or datetime.now(timezone.utc).isoformat()
+    db.execute("""INSERT INTO task_evidence(task_id, attempt_id, project_id,
+          stage, command, base_sha, commit_sha, acceptance_id,
+          exit_code, timeout, started_at, ended_at, stdout_tail, stderr_tail)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (task_id, attempt_id, project_id,
+         evidence.get("stage"), evidence.get("command"), base_sha,
+         evidence.get("commit_sha"), evidence.get("ci_run_id") or evidence.get("acceptance_id"),
+         evidence.get("exit_code"), 1 if evidence.get("timeout") else 0,
+         evidence.get("started_at") or ended_at, ended_at,
+         json.dumps(evidence.get("stdout_tail") or [], ensure_ascii=False),
+         json.dumps(evidence.get("stderr_tail") or [], ensure_ascii=False)))
 
 
 def finish(db,p,t,status,error=None,sha=None):
@@ -1471,6 +1511,15 @@ def task(db,p,t):
                 err_start_offset = errpath.stat().st_size if errpath.exists() and errpath.stat().st_size <= 2_000_000 else 0
                 untracked_before_verify = changes(cwd, untracked_only=True)
                 timed_out = False
+                # 2026-12-01 D5 follow-up: attribute this verify run in
+                # the raw logs and in the evidence chain. One attempt id
+                # per run, start time, and the base SHA the code started
+                # from -- so a failure in verify.log can be traced to
+                # its task and execution environment directly.
+                attempt_id = uuid.uuid4().hex[:12]
+                verify_started_at = datetime.now(timezone.utc).isoformat()
+                _verify_log_header(logpath, t["id"], attempt_id, verify_started_at)
+                _verify_log_header(errpath, t["id"], attempt_id, verify_started_at)
                 try:
                     # P0-04 §6: verify runs as the supervisor (root) in this
                     # deployment, because the btrfs home cannot be chowned
@@ -1517,6 +1566,8 @@ def task(db,p,t):
                         "stage": "verify", "command": t["verify_cmd"],
                         "exit_code": rc, "timeout": timed_out,
                         "failing_subcommand": "unknown",
+                        "attempt_id": attempt_id, "base_sha": base,
+                        "started_at": verify_started_at,
                         "stdout_tail": _log_tail(logpath, start_offset),
                         "stderr_tail": _log_tail(errpath, err_start_offset),
                         "ts": datetime.now(timezone.utc).isoformat(),
@@ -2736,14 +2787,55 @@ def consult_advisor(client, question):
     return None, None
 
 
-def _problem_solve_guard(db, task_id, last_error):
+def _env_recovered(task, project):
+    """Re-check whether an env-class block is still in force.
+
+    Returns (recovered, reason). Runs the task's preflight
+    (declared tools + disk + workdir) and, when the error names a
+    specific missing tool, also checks that tool exists now -- it
+    may not be in env_requires, so the preflight alone would miss
+    it. recovered is True only when both pass. reason names the
+    first failing check (None when recovered).
+    """
+    try:
+        requires = json.loads(task.get("env_requires_json") or "[]")
+    except (ValueError, TypeError):
+        requires = []
+    try:
+        err = preflight(requires, repo(project["cwd"]))
+    except Exception as exc:  # noqa: BLE001 - a broken check is not a recovery
+        return False, f"preflight check failed: {exc}"
+    if err is not None:
+        return False, err
+    last_error = task.get("last_error") or ""
+    m = re.search(r"tool missing:\s*([A-Za-z0-9_.-]+)", last_error)
+    if m:
+        tool = m.group(1)
+        if shutil.which(tool) is None and _find_tool_in_standard_locations(tool) is None:
+            return False, f"tool missing: {tool}"
+    return True, None
+
+
+def _problem_solve_guard(db, task, project):
     """True when the solver may act on this task now.
 
     Only when its current error differs from the error recorded by
     the most recent problem_solve event for it (or there is none).
     A repeated identical error means the previous action did not
     change anything, so acting again would just repeat it.
+
+    Exception -- environment errors: the error text is stale by
+    nature (a disk that was full may be free now, a tool may have
+    been installed). When the recorded error is env-class and
+    identical, re-run the task's preflight instead of trusting the
+    text: allow re-examination only when the preflight actually
+    passes now (the environment recovered); otherwise stay blocked.
+    The preflight is deterministic and cheap, and the retry it
+    unlocks is still gated by task()'s own preflight before any
+    model call, so this cannot cause an unbounded retry loop.
     """
+    task_id = task["id"]
+    last_error = task.get("last_error") or ""
     row = db.execute(
         "SELECT summary FROM events WHERE task_id=? AND stage='problem_solve' "
         "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
@@ -2754,7 +2846,24 @@ def _problem_solve_guard(db, task_id, last_error):
     if marker not in summary:
         return True
     recorded = summary.split(marker, 1)[1].split(" | ", 1)[0]
-    return recorded != (last_error or "")[:200]
+    if recorded != last_error[:200]:
+        return True
+    # Same error as the last solve. For env-class errors, the text
+    # may be stale: re-check the actual environment.
+    kind, _ = classify_blocked(task)
+    if kind != "env":
+        return False
+    recovered, reason = _env_recovered(task, project)
+    if recovered:
+        return True
+    # Still broken: keep the blocking reason current (the fresh
+    # preflight error) without spamming an event every cycle. The
+    # next cycle re-arms only if the reason actually changes.
+    if reason:
+        fresh = f"ENV_BLOCKED: {reason}"
+        if fresh != last_error:
+            db.execute("UPDATE tasks SET last_error=? WHERE id=?", (fresh, task_id))
+    return False
 
 
 def _record_problem_solve(db, project_id, task_id, kind, action, last_error, reasoning):
@@ -2815,51 +2924,64 @@ def problem_solve(db, p):
     (retry or replan request -- the cycle counts it as work), False
     when there was nothing to solve or the block is hard/deferred.
     """
-    row = db.execute(
+    # 2026-12-01 D5/T0 deadlock fix: try every qualifying blocked task
+    # in age order, not just the oldest. A guard-blocked task (same
+    # error as its last problem_solve) must not prevent solving the
+    # next one -- previously LIMIT 1 + a guard hit on the oldest task
+    # (01a-M2, stale env error) made problem_solve return False, the
+    # planner produced nothing, diagnose_stall paused the project,
+    # and four cycles ran with zero events.
+    rows = db.execute(
         """SELECT t.* FROM tasks t WHERE t.project_id=? AND t.status='blocked'
            AND t.replan_requested=0
            AND EXISTS (SELECT 1 FROM task_deps d JOIN tasks dt ON dt.id=d.task_id
                        WHERE d.depends_on_task_id=t.id AND dt.status='pending')
-           ORDER BY t.updated_at, t.id LIMIT 1""",
-        (p["id"],)).fetchone()
-    if row is None:
+           ORDER BY t.updated_at, t.id""",
+        (p["id"],)).fetchall()
+    for row in rows:
+        t = dict(row)
+        last_error = t["last_error"] or ""
+        if not _problem_solve_guard(db, t, p):
+            continue
+        if _problem_solve_one(db, p, t, last_error):
+            return True
         return False
-    t = dict(row)
-    last_error = t["last_error"] or ""
-    if not _problem_solve_guard(db, t["id"], last_error):
-        return False
+    return False
+
+
+def _problem_solve_one(db, p, t, last_error):
+    """Classify one guard-passing blocked task and take one bounded
+    action. Returns True when an action was taken (retry or replan),
+    False when the block is hard/deferred. Split out of problem_solve
+    so the caller can iterate over candidates.
+    """
     kind, _detail = classify_blocked(t)
     action = "defer"
     reasoning = ""
     guidance = ""
     if kind == "env":
-        # Tool missing. If it exists in a standard location, this is
-        # a PATH gap: make it visible in this process and retry the
-        # task (the preflight then passes). Otherwise it is truly
-        # missing -- a hard environment block, do not retry.
+        # The environment may have recovered since the block (disk
+        # freed, tool installed, PATH fixed). Re-check it before
+        # deciding: retry only when it actually passes now,
+        # otherwise defer with the fresh, specific reason. This also
+        # fixes the old branch, which reported every non-tool env
+        # error (e.g. disk low) as "tool not installed".
+        # First, try the PATH fix for a missing tool.
         m = re.search(r"tool missing:\s*([A-Za-z0-9_.-]+)", last_error)
         tool = m.group(1) if m else ""
         where = _find_tool_in_standard_locations(tool) if tool else None
         if where and where not in os.environ.get("PATH", "").split(os.pathsep):
             os.environ["PATH"] = where + os.pathsep + os.environ.get("PATH", "")
-            requires = json.loads(t["env_requires_json"]) if t.get("env_requires_json") else []
-            err = preflight(requires, repo(p["cwd"]))
-            if err is None:
-                action = "retry"
-                reasoning = (f"env: tool {tool} exists at {where} but was not on PATH; "
-                             "added to this process PATH and the preflight now passes")
-                guidance = f"problem_solve env fix: PATH now includes {where}; retry after PATH correction"
-            else:
-                reasoning = (f"env: tool {tool} found at {where} but the preflight still fails ({err}); "
-                             "not retrying a still-broken environment")
-        elif where:
+        recovered, err = _env_recovered(t, p)
+        if recovered:
             action = "retry"
-            reasoning = (f"env: tool {tool} exists at {where} and is already on PATH; "
-                         "the earlier failure was a stale environment, retry once")
-            guidance = "problem_solve env fix: tool is present; retry after environment re-check"
+            reasoning = ("env: preflight now passes; the environment recovered "
+                         "since the block, retry once")
+            guidance = ("problem_solve env fix: preflight passes now; "
+                        "retry after environment recovery")
         else:
-            reasoning = (f"env: tool {tool or '?'} is not installed in any standard location; "
-                         "hard environment block, needs the tool installed, not a retry")
+            reasoning = (f"env: preflight still fails ({err}); "
+                         "not retrying a still-broken environment")
     elif kind == "code_audit":
         # L1 rejected the fix twice. The rejection text already states
         # the defect precisely; turn it into concrete replan guidance

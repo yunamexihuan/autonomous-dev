@@ -126,6 +126,98 @@ class TestProblemSolve(ProblemSolverBase):
         self.assertFalse(runner.problem_solve(self.db, self.project))
         self.assertEqual(solve_events(), 2)
 
+    def test_guard_blocked_oldest_skipped_next_solved(self):
+        # 2026-12-01 D5/T0 deadlock: the oldest blocked task (01a-M2)
+        # was guard-blocked by a stale env error, and problem_solve
+        # returned False without trying the next blocked task, so the
+        # cycle stalled and diagnose_stall paused the project. The
+        # solver must skip a guard-blocked candidate and solve the
+        # next guard-passing one.
+        self.add_blocked_prereq(
+            blocked_id="b1", pending_id="p1",
+            last_error="ENV_BLOCKED: tool missing: definitely-not-a-tool-xyz")
+        self.db.execute(
+            "INSERT INTO events(project_id,task_id,stage,summary) "
+            "VALUES(?,'b1','problem_solve',?)",
+            (self.project["id"],
+             "class=env action=defer error=ENV_BLOCKED: tool missing: "
+             "definitely-not-a-tool-xyz | env: tool ? is not installed"))
+        self.add_blocked_prereq(
+            blocked_id="b2", pending_id="p2",
+            last_error="L1 rejected: [\"The cancel path relies on `x` "
+                       "but does not narrow it\"]")
+        self.db.execute(
+            "UPDATE tasks SET updated_at='2026-12-01 06:00:00' WHERE id='b1'")
+        self.db.execute(
+            "UPDATE tasks SET updated_at='2026-12-01 07:00:00' WHERE id='b2'")
+        self.assertTrue(runner.problem_solve(self.db, self.project))
+        row1 = self.db.execute(
+            "SELECT replan_requested FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row1[0], 0)
+        row2 = self.db.execute(
+            "SELECT replan_requested FROM tasks WHERE id='b2'").fetchone()
+        self.assertEqual(row2[0], 1)
+
+    def test_stale_env_error_recovered_retries(self):
+        # 2026-12-01 01a-M2: disk-low block, /tmp recovered after a
+        # restart, but the guard kept blocking on the stale error
+        # text. With the environment recovered, problem_solve must
+        # retry instead of stalling.
+        self.add_blocked_prereq(
+            blocked_id="b1", pending_id="p1",
+            last_error="ENV_BLOCKED: disk low: tmp has 101MB free, need 250MB")
+        self.db.execute(
+            "INSERT INTO events(project_id,task_id,stage,summary) "
+            "VALUES(?,'b1','problem_solve',?)",
+            (self.project["id"],
+             "class=env action=defer error=ENV_BLOCKED: disk low: tmp has "
+             "101MB free, need 250MB | env: preflight still fails"))
+        with patch.object(runner, "preflight", return_value=None):
+            self.assertTrue(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row[0], "pending")
+
+    def test_stale_env_error_still_broken_stays_blocked(self):
+        # Same stale disk-low error, but the environment is still
+        # broken: the task stays blocked and the fresh reason is
+        # recorded on the task.
+        self.add_blocked_prereq(
+            blocked_id="b1", pending_id="p1",
+            last_error="ENV_BLOCKED: disk low: tmp has 101MB free, need 250MB")
+        self.db.execute(
+            "INSERT INTO events(project_id,task_id,stage,summary) "
+            "VALUES(?,'b1','problem_solve',?)",
+            (self.project["id"],
+             "class=env action=defer error=ENV_BLOCKED: disk low: tmp has "
+             "101MB free, need 250MB | env: preflight still fails"))
+        with patch.object(runner, "preflight",
+                          return_value="disk low: tmp has 50MB free, need 250MB"):
+            self.assertFalse(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status, last_error FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row[0], "blocked")
+        self.assertIn("50MB free", row[1])
+
+    def test_stale_tool_missing_recovered_retries(self):
+        # A missing tool that has since been installed: the guard
+        # must let the retry through.
+        self.add_blocked_prereq(
+            blocked_id="b1", pending_id="p1",
+            last_error="ENV_BLOCKED: tool missing: some-tool-xyz")
+        self.db.execute(
+            "INSERT INTO events(project_id,task_id,stage,summary) "
+            "VALUES(?,'b1','problem_solve',?)",
+            (self.project["id"],
+             "class=env action=defer error=ENV_BLOCKED: tool missing: "
+             "some-tool-xyz | env: tool not installed"))
+        with patch.object(runner, "preflight", return_value=None), \
+                patch("shutil.which", return_value="/usr/bin/some-tool-xyz"):
+            self.assertTrue(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row[0], "pending")
+
     def test_env_truly_missing_defers(self):
         self.add_blocked_prereq(
             last_error="ENV_BLOCKED: tool missing: definitely-not-a-tool-xyz")
