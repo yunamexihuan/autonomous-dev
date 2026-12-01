@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v0.3-open — 2026-12-01 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.3 (base `local_runner`
+  `87260b8`, 1 commit past v0.2 base `6301f78`):
+  `87260b8` Problem Solver: detect strategy failure across the
+  replacement lineage and escalate to the advisor.
+- Added: `knowledge/faults/strategy-failure-advisor-escalation-20261201.md`
+  (M3 four-round same-root-cause failure, advisor never called,
+  lineage-aware detection, production validation, open tension).
+- Public review: scanned the changed files for machine IDs, GitHub
+  usernames, real names, emails, Drive IDs, instabox domain, Bearer
+  tokens, and `sk-`/`ghp_` patterns — 0 hits. No product source, no
+  live state, no credentials.
+
 ## v0.2-open — 2026-12-01 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.2 (base `local_runner`

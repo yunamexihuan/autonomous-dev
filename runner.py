@@ -2176,7 +2176,7 @@ def _plan(db,p):
             "SELECT id,title,last_error FROM tasks WHERE project_id=? AND status='blocked' AND replan_requested=1 ORDER BY id",
             (p["id"],)).fetchall()
         blocked_guidance = "\n".join(
-            f"BLOCKED NEEDS REPLACEMENT {r['id']}: {r['title']} -- last error: {((r['last_error'] or '')[:300])}"
+            f"BLOCKED NEEDS REPLACEMENT {r['id']}: {r['title']} -- last error: {((r['last_error'] or '')[:600])}"
             for r in blocked_replan)
         # Recently completed work, so the planner does not re-create a
         # task whose goal is already met (e.g. re-clearing tsc errors
@@ -2787,6 +2787,97 @@ def consult_advisor(client, question):
     return None, None
 
 
+_GENERIC_ERROR_TOKENS = frozenset({
+    "the", "and", "only", "requires", "require", "least", "times", "time",
+    "contains", "contain", "calls", "call", "occurrences", "occurrence",
+    "verify", "cmd", "rejected", "reject", "diff", "does", "not", "while",
+    "but", "with", "from", "that", "this", "have", "been", "were", "than",
+    "then", "must", "should", "required", "count", "file", "task", "error",
+    "failed", "failure", "check", "gate", "level", "satisfy", "supplied",
+    "has", "had", "are", "was", "for", "its", "into", "after", "before",
+    "when", "which", "there", "here", "more", "less", "each", "both",
+})
+
+
+def _error_tokens(err):
+    """Specific identifier tokens in an error: filenames and CamelCase /
+    snake_case identifiers, lowercased, generic words removed. Two
+    failures that share such a token talk about the same code, which is
+    the signal for a repeated root cause."""
+    tokens = set()
+    for m in re.finditer(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)?", (err or "").lower()):
+        tok = m.group(0)
+        if len(tok) < 4 or tok in _GENERIC_ERROR_TOKENS:
+            continue
+        tokens.add(tok)
+    return tokens
+
+
+def _lineage_ids(db, task_id):
+    """This task plus every ancestor it replaced, oldest last.
+
+    Walks task_replacements backwards (new -> old). A new task id does
+    not reset the failure history: the lineage is what carries the
+    evidence that a strategy has already been tried."""
+    ids = [task_id]
+    seen = {task_id}
+    cur = task_id
+    try:
+        while True:
+            row = db.execute(
+                "SELECT old_task_id FROM task_replacements WHERE new_task_id=?",
+                (cur,)).fetchone()
+            if row is None:
+                break
+            old = row["old_task_id"]
+            if old in seen:
+                break
+            seen.add(old)
+            ids.append(old)
+            cur = old
+    except Exception:  # noqa: BLE001 - a missing table means no lineage
+        pass
+    return ids
+
+
+def _strategy_failed(db, task, kind, last_error):
+    """True when the deterministic strategy has already failed on this
+    task's lineage.
+
+    Returns (failed, prior_count, history) where history lists the prior
+    problem_solve events in the lineage with the same kind as
+    (task_id, recorded_error). 'Failed' means the same kind of failure
+    already hit the lineage and the current error shares a specific
+    identifier token with a prior one (same root cause), or the same
+    kind has already recurred twice (the repetition itself is the
+    signal). The first occurrence is not a strategy failure: it is
+    handled cheaply by the kind branches.
+    """
+    lineage = _lineage_ids(db, task["id"])
+    if len(lineage) < 2:
+        return False, 0, []
+    placeholders = ",".join("?" * len(lineage))
+    rows = db.execute(
+        f"SELECT task_id, summary FROM events WHERE task_id IN ({placeholders}) "
+        "AND stage='problem_solve' ORDER BY id",
+        tuple(lineage)).fetchall()
+    priors = []
+    for r in rows:
+        summary = r["summary"] or ""
+        if not summary.startswith(f"class={kind} "):
+            continue
+        err = ""
+        if " error=" in summary:
+            err = summary.split(" error=", 1)[1].split(" | ", 1)[0]
+        priors.append((r["task_id"], err))
+    if not priors:
+        return False, 0, []
+    cur_tokens = _error_tokens(last_error)
+    overlap = any(cur_tokens & _error_tokens(err) for _, err in priors)
+    failed = overlap or len(priors) >= 2
+    return failed, len(priors), priors
+
+
 def _env_recovered(task, project):
     """Re-check whether an env-class block is still in force.
 
@@ -2959,6 +3050,62 @@ def _problem_solve_one(db, p, t, last_error):
     action = "defer"
     reasoning = ""
     guidance = ""
+    # Strategy-failure check (cross-kind, 2026-12-01): when the same root
+    # cause already recurred in this task's replacement lineage, the
+    # deterministic strategy has been tried and did not work. Do not
+    # replan the same way again; ask the advisor for a strategy change
+    # (redefine, split, change approach) and let its diagnosis become
+    # the replan guidance. The first occurrence is handled cheaply by
+    # the kind branches below; a repeat goes here instead. If no advisor
+    # answers, defer rather than repeating the failed replan.
+    failed, prior_count, history = _strategy_failed(db, t, kind, last_error)
+    if failed:
+        hist_lines = " ".join(
+            f"- attempt {tid[-6:]}: {err[:160]}" for tid, err in history)
+        question = (
+            "A task lineage has failed repeatedly with the same root cause; "
+            "the deterministic strategy (replan with the rejection text) has "
+            "not worked. "
+            f"Task: {t.get('title', '')}. Prompt: {(t.get('prompt') or '')[:400]}. "
+            f"Current error: {last_error[:300]}. Prior failures in this lineage "
+            f"({prior_count}): {hist_lines} "
+            "Diagnose: (1) why does the coder keep producing the same "
+            "incomplete fix; (2) did it get the complete task context; "
+            "(3) are all the required branches or locations clearly "
+            "identified; (4) is the task too big for one construction -- "
+            "should it be split into smaller independently verifiable "
+            "tasks; (5) does the quantity check in the acceptance command "
+            "truly match the real business call path, or is it a proxy "
+            "that invites meaningless calls. Give the single most concrete "
+            "strategy change and the exact next step. Answer in 4 short "
+            "sentences or fewer. Do NOT propose adding meaningless calls "
+            "just to satisfy a count, and do NOT lower the real business "
+            "acceptance standard.")
+        client = Clients(db, p, t["id"])
+        answer, model = consult_advisor(client, question)
+        if answer:
+            action = "replan"
+            reasoning = (f"strategy failure: same {kind} root cause recurred "
+                         f"{prior_count + 1} times in this lineage; advisor "
+                         f"({model}) diagnosed the cause, so the replacement "
+                         "must follow its strategy change, not repeat the "
+                         "failed approach")
+            guidance = (f"problem_solve STRATEGY-FAILURE replan: advisor ({model}) "
+                        f"diagnosis: {answer[:500]} "
+                        "The replacement must follow this strategy change "
+                        "(redefine, split, or change approach as diagnosed) and "
+                        "re-verify the same acceptance command; do not repeat "
+                        "the rejected approach.")
+        else:
+            reasoning = (f"strategy failure: same {kind} root cause recurred "
+                         f"{prior_count + 1} times in this lineage and no "
+                         "advisor (free or Sol) returned a usable diagnosis; "
+                         "deferring rather than repeating the failed replan")
+        _record_problem_solve(db, p["id"], t["id"], kind, action, last_error, reasoning)
+        if action in ("retry", "replan"):
+            _reopen_blocked(db, p["id"], t, action, guidance)
+            return True
+        return False
     if kind == "env":
         # The environment may have recovered since the block (disk
         # freed, tool installed, PATH fixed). Re-check it before

@@ -366,5 +366,142 @@ class TestEmptyModelResponse(unittest.TestCase):
         self.assertEqual(result["verdict"], "PASS")
 
 
+class TestStrategyFailure(ProblemSolverBase):
+    """Strategy-failure detection (2026-12-01): a repeated root cause in
+    a task's replacement lineage must trigger an advisor call for a
+    strategy change, not another identical deterministic replan. The
+    first occurrence stays cheap and deterministic."""
+
+    ERR_OLD = ("L1 rejected: [\"IndependentModulesPage.tsx has only 2 "
+               "`taskId:` occurrences, but the task verify requires at "
+               "least 6.\"]")
+    ERR_NEW = ("L1 rejected: [\"IndependentModulesPage.tsx calls "
+               "startModulePipelineTranslate only 2 times, but verify_cmd "
+               "requires at least 3\", \"IndependentModulesPage.tsx contains "
+               "only 2 'taskId:' occurrences, but verify_cmd requires at "
+               "least 6\"]")
+
+    def _lineage(self, old_err=ERR_OLD, new_err=ERR_NEW):
+        """old (skipped) -> new (blocked) with a problem_solve event on old."""
+        self.add_task(tid="old1", title="old task", status="skipped")
+        self.db.execute("UPDATE tasks SET last_error=? WHERE id='old1'",
+                        (old_err,))
+        self.add_blocked_prereq(blocked_id="new1", pending_id="p1",
+                                last_error=new_err)
+        self.db.execute(
+            "INSERT INTO task_replacements VALUES('old1', 'new1')")
+        self.db.execute(
+            "INSERT INTO events(project_id,task_id,stage,summary) "
+            "VALUES(1,'old1','problem_solve',?)",
+            (f"class=code_audit action=replan error={old_err[:200]} | prior",))
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE id='new1'").fetchone()
+
+    def test_first_occurrence_is_not_strategy_failure(self):
+        task = self.add_blocked_prereq()
+        failed, count, _ = runner._strategy_failed(
+            self.db, dict(task), "code_audit", task["last_error"])
+        self.assertFalse(failed)
+        self.assertEqual(count, 0)
+
+    def test_repeat_root_cause_detected_via_lineage(self):
+        task = self._lineage()
+        failed, count, history = runner._strategy_failed(
+            self.db, dict(task), "code_audit", task["last_error"])
+        self.assertTrue(failed)
+        self.assertEqual(count, 1)
+        self.assertEqual(history[0][0], "old1")
+        self.assertIn("taskId", history[0][1])
+
+    def test_different_kind_is_not_strategy_failure(self):
+        task = self._lineage()
+        failed, _, _ = runner._strategy_failed(
+            self.db, dict(task), "env", "ENV_BLOCKED: tool missing: go")
+        self.assertFalse(failed)
+
+    def test_no_token_overlap_single_prior_is_not_strategy_failure(self):
+        task = self._lineage(
+            old_err="L1 rejected: [\"SettingsPage.tsx misses the "
+                    "exported theme constant\"]",
+            new_err="L1 rejected: [\"ConnectionTab.tsx has no retry "
+                    "button for the probe\"]")
+        failed, count, _ = runner._strategy_failed(
+            self.db, dict(task), "code_audit", task["last_error"])
+        self.assertFalse(failed)
+        self.assertEqual(count, 1)
+
+    def test_two_priors_trigger_without_token_overlap(self):
+        task = self._lineage()
+        self.db.execute(
+            "INSERT INTO events(project_id,task_id,stage,summary) "
+            "VALUES(1,'old1','problem_solve',?)",
+            ("class=code_audit action=replan error=L1 rejected: "
+             "[\"OtherFile.tsx lacks a label\"] | prior2",))
+        failed, count, _ = runner._strategy_failed(
+            self.db, dict(task), "code_audit", task["last_error"])
+        self.assertTrue(failed)
+        self.assertEqual(count, 2)
+
+    def test_strategy_failure_calls_advisor_and_replans(self):
+        task = self._lineage()
+        fake = FakeAdvisorClient(
+            {"hy4-flash-free": "Split into two tasks: wire three "
+             "branches each, then verify the real call path."})
+        with patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free"]), \
+             patch.object(runner, "Clients",
+                          lambda *a: fake):
+            self.assertTrue(runner.problem_solve(self.db, self.project))
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0][1], "advisor")
+        row = self.db.execute(
+            "SELECT status, replan_requested, last_error FROM tasks "
+            "WHERE id='new1'").fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 1)
+        self.assertIn("STRATEGY-FAILURE", row["last_error"])
+        self.assertIn("Split into two tasks", row["last_error"])
+        summary = self.db.execute(
+            "SELECT summary FROM events WHERE task_id='new1' AND "
+            "stage='problem_solve' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("strategy failure", summary)
+        self.assertIn("hy4-flash-free", summary)
+
+    def test_strategy_failure_defers_when_no_advisor(self):
+        task = self._lineage()
+        fake = FakeAdvisorClient({"hy4-flash-free": ""})
+        with patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free"]), \
+             patch.object(runner, "Clients",
+                          lambda *a: fake), \
+             patch.dict(runner.CFG, {"coder_default": "gpt-6.2-sol"}):
+            self.assertFalse(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status, replan_requested FROM tasks WHERE id='new1'"
+        ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 0)
+        summary = self.db.execute(
+            "SELECT summary FROM events WHERE task_id='new1' AND "
+            "stage='problem_solve' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("strategy failure", summary)
+        self.assertIn("no advisor", summary)
+
+    def test_first_occurrence_still_deterministic_replan_no_advisor(self):
+        task = self.add_blocked_prereq(
+            last_error="L1 rejected: [\"The cancel path relies on "
+                       "`activeModuleTaskID` but does not narrow it\"]")
+        fake = FakeAdvisorClient({"hy4-flash-free": "should not be called"})
+        with patch.object(runner, "Clients", lambda *a: fake):
+            self.assertTrue(runner.problem_solve(self.db, self.project))
+        self.assertEqual(fake.calls, [])
+        row = self.db.execute(
+            "SELECT replan_requested, last_error FROM tasks WHERE id='b1'"
+        ).fetchone()
+        self.assertEqual(row["replan_requested"], 1)
+        self.assertIn("problem_solve replan", row["last_error"])
+        self.assertNotIn("STRATEGY-FAILURE", row["last_error"])
+
+
 if __name__ == "__main__":
     unittest.main()
