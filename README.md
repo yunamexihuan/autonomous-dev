@@ -67,6 +67,7 @@ and credentials to your own environment.
 
 ## Safety
 
+- License: MIT (see `LICENSE`).
 - Never trigger GitHub Actions. Zero extra cash is the design constraint.
 - Never force-push `main`. Releases are Draft only.
 - See `SECURITY.md` and `AGENTS.md` before doing anything else.

@@ -2,6 +2,7 @@
 
 ## v0.1-open — 2026-12-01 (public research version)
 
+- License: MIT (`LICENSE`, added 2026-12-01).
 - Sanitized snapshot of the private AUTONOMOUS backup (base
   `local_runner` `38a2625`), published as the public research version
   with its own independent history (single commit). See
