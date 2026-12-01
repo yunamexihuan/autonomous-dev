@@ -1,4 +1,4 @@
-# AUTONOMOUS-Open — public technical research version
+# autonomous-dev — public technical research version
 
 AUTONOMOUS is a periodic-wake autonomous development system: a user gives one
 project goal, and the system understands it, plans it, builds it, tests it,

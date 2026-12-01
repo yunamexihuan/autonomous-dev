@@ -37,8 +37,8 @@ source outside this repo.
 ## 2. Restore the code
 
 ```sh
-git clone <this-public-repo-url> AUTONOMOUS-Open
-cd AUTONOMOUS-Open
+git clone <this-public-repo-url> autonomous-dev
+cd autonomous-dev
 bash scripts/verify-backup.sh
 ```
 

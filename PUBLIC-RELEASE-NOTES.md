@@ -1,4 +1,4 @@
-# PUBLIC-RELEASE-NOTES — AUTONOMOUS-Open v0.1 (2026-12-01)
+# PUBLIC-RELEASE-NOTES — autonomous-dev v0.1 (2026-12-01)
 
 ## What this is
 
