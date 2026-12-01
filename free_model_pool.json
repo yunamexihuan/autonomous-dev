@@ -1,0 +1,54 @@
+{
+  "confirmed_at": "2026-11-30T09:55:29.102043+00:00",
+  "source": "opencode-go list-models (go.monthly_usage null) + live probe (list_cost 0)",
+  "models": [
+    {
+      "id": "beam-free",
+      "api": "chat-completions",
+      "go_limit": null,
+      "status": "confirmed",
+      "free_basis": "catalog go.monthly_usage null + probe list_cost 0",
+      "list_cost": 0,
+      "probe": {
+        "prompt_tokens": 58,
+        "completion_tokens": 35,
+        "latency_ms": 962,
+        "json_ok": true
+      }
+    },
+    {
+      "id": "hy4-flash-free",
+      "api": "chat-completions",
+      "go_limit": null,
+      "status": "confirmed",
+      "free_basis": "catalog go.monthly_usage null + probe list_cost 0",
+      "list_cost": 0,
+      "probe": {
+        "prompt_tokens": 32,
+        "completion_tokens": 36,
+        "latency_ms": 2501,
+        "json_ok": true
+      }
+    },
+    {
+      "id": "hungerg-free",
+      "api": "chat-completions",
+      "go_limit": null,
+      "status": "confirmed",
+      "free_basis": "catalog go.monthly_usage null + probe list_cost 0",
+      "list_cost": 0,
+      "probe": {
+        "prompt_tokens": 217,
+        "completion_tokens": 7,
+        "latency_ms": 1336,
+        "json_ok": true
+      }
+    }
+  ],
+  "unavailable": [
+    {
+      "id": "iceman-contributor-free",
+      "reason": "HTTPError: HTTP Error 400: Bad Request"
+    }
+  ]
+}

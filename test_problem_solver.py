@@ -1,0 +1,278 @@
+"""Problem Solver mode regression tests (offline, mocked models).
+
+Covers the internal autonomous problem-solving capability:
+- deterministic classification of a blocked task from its evidence
+- one bounded action per cycle (retry / replan request / defer)
+- the guard that prevents re-solving the same unchanged error
+- the advisor ladder (free models first, Sol once on failure)
+- the environment PATH robustness fix (standard user bin dirs)
+
+Every model call is mocked. Each test uses an isolated temp STATE
+directory and a temp git repo. No test makes a real model API call,
+starts ssk, or redeems a Codex card.
+"""
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import db
+import envcheck
+import free_pool
+import llm_clients as llm
+import runner
+from test_autonomous_v1 import V1Base
+
+
+class FakeAdvisorClient:
+    """Stand-in for Clients: returns canned answers per model."""
+
+    def __init__(self, answers):
+        # answers: {model_id: str | Exception}
+        self.answers = answers
+        self.calls = []
+
+    def call(self, model, stage, dynamic, sandbox="read-only", go=False, direct=False):
+        self.calls.append((model, stage, go))
+        outcome = self.answers.get(model)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome is None:
+            return ""
+        return outcome
+
+
+class ProblemSolverBase(V1Base):
+    def add_blocked_prereq(self, blocked_id="b1", pending_id="p1",
+                           last_error="L1 rejected: [\"x\"]",
+                           blocked_status="blocked"):
+        """A blocked task that a pending task depends on (a deadlock)."""
+        self.add_task(tid=blocked_id, title="blocked " + blocked_id,
+                      status=blocked_status)
+        self.db.execute("UPDATE tasks SET last_error=? WHERE id=?",
+                        (last_error, blocked_id))
+        self.add_task(tid=pending_id, title="pending " + pending_id,
+                      status="pending")
+        self.db.execute(
+            "INSERT INTO task_deps(task_id, depends_on_task_id) VALUES(?, ?)",
+            (pending_id, blocked_id))
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE id=?", (blocked_id,)).fetchone()
+
+
+class TestClassifyBlocked(unittest.TestCase):
+    def test_kinds(self):
+        cases = [
+            ("ENV_BLOCKED: tool missing: go", "env"),
+            ("L1 rejected: [\"bad\"]", "code_audit"),
+            ("TASK_ERROR: verify exit 1", "code_verify"),
+            ("TASK_ERROR: scope violation", "code_scope"),
+            ("environment failure (disk full): x", "env"),
+            ("", "unknown"),
+            ("something else entirely", "unknown"),
+        ]
+        for err, want in cases:
+            kind, _ = runner.classify_blocked({"last_error": err})
+            self.assertEqual(kind, want, err)
+
+
+class TestProblemSolve(ProblemSolverBase):
+    def test_no_blocked_prereq_returns_false(self):
+        self.add_task(tid="p1", title="only pending", status="pending")
+        self.assertFalse(runner.problem_solve(self.db, self.project))
+        n = self.db.execute(
+            "SELECT count(*) FROM events WHERE stage='problem_solve'"
+        ).fetchone()[0]
+        self.assertEqual(n, 0)
+
+    def test_audit_rejection_requests_replan(self):
+        self.add_blocked_prereq(
+            last_error="L1 rejected: [\"The cancel path relies on "
+                       "`activeModuleTaskID` but does not narrow it\"]")
+        self.assertTrue(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status, replan_requested, last_error FROM tasks WHERE id='b1'"
+        ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 1)
+        self.assertIn("problem_solve replan", row["last_error"])
+        self.assertIn("activeModuleTaskID", row["last_error"])
+        stages = [r[0] for r in self.db.execute(
+            "SELECT stage FROM events WHERE task_id='b1' ORDER BY id")]
+        self.assertIn("problem_solve", stages)
+        self.assertIn("replan", stages)
+
+    def test_guard_prevents_repeat_on_same_error(self):
+        # A deferred task (env, truly missing tool) records a
+        # problem_solve event. The same unchanged error must not
+        # trigger a second evaluation; a changed error re-arms it.
+        self.add_blocked_prereq(
+            last_error="ENV_BLOCKED: tool missing: definitely-not-a-tool-xyz")
+
+        def solve_events():
+            return self.db.execute(
+                "SELECT count(*) FROM events WHERE task_id='b1' "
+                "AND stage='problem_solve'").fetchone()[0]
+
+        self.assertFalse(runner.problem_solve(self.db, self.project))
+        self.assertEqual(solve_events(), 1)
+        # Same unchanged error: the guard blocks a repeat evaluation.
+        self.assertFalse(runner.problem_solve(self.db, self.project))
+        self.assertEqual(solve_events(), 1)
+        # A new error re-arms it (it evaluates again, and defers again).
+        self.db.execute("UPDATE tasks SET last_error=? WHERE id='b1'",
+                        ("ENV_BLOCKED: tool missing: another-missing-tool",))
+        self.assertFalse(runner.problem_solve(self.db, self.project))
+        self.assertEqual(solve_events(), 2)
+
+    def test_env_truly_missing_defers(self):
+        self.add_blocked_prereq(
+            last_error="ENV_BLOCKED: tool missing: definitely-not-a-tool-xyz")
+        self.assertFalse(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row["status"], "blocked")
+        ev = self.db.execute(
+            "SELECT summary FROM events WHERE task_id='b1' AND stage='problem_solve'"
+        ).fetchone()
+        self.assertIsNotNone(ev)
+        self.assertIn("class=env", ev["summary"])
+        self.assertIn("action=defer", ev["summary"])
+
+    def test_env_tool_found_retries(self):
+        self.add_blocked_prereq(
+            last_error="ENV_BLOCKED: tool missing: go")
+        with patch.object(runner, "_find_tool_in_standard_locations",
+                          return_value="/home/test/.local/bin"), \
+             patch.object(runner, "preflight", return_value=None):
+            self.assertTrue(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status, codex_retries FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["codex_retries"], 0)
+
+    def test_verify_failure_uses_advisor_then_replans(self):
+        self.add_blocked_prereq(
+            last_error="TASK_ERROR: verify exit 1")
+        self.db.execute(
+            "UPDATE tasks SET last_evidence=? WHERE id='b1'",
+            (json.dumps({"stage": "verify", "command": "npm ls x && true",
+                         "exit_code": 1, "stdout_tail": ["verify exit=1"],
+                         "stderr_tail": []}),))
+        fake = FakeAdvisorClient({
+            "hy4-flash-free": "Root cause: the package was never installed. "
+                               "Next step: run npm install @radix-ui/react-tooltip.",
+        })
+        with patch.object(runner, "Clients", return_value=fake), \
+             patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free"]):
+            self.assertTrue(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status, replan_requested, last_error FROM tasks WHERE id='b1'"
+        ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 1)
+        self.assertIn("npm install @radix-ui/react-tooltip", row["last_error"])
+        self.assertEqual(fake.calls[0][0], "hy4-flash-free")
+
+    def test_verify_failure_no_advisor_answer_defers(self):
+        self.add_blocked_prereq(
+            last_error="TASK_ERROR: verify exit 1")
+        fake = FakeAdvisorClient({})
+        with patch.object(runner, "Clients", return_value=fake), \
+             patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free"]):
+            self.assertFalse(runner.problem_solve(self.db, self.project))
+        row = self.db.execute(
+            "SELECT status, replan_requested FROM tasks WHERE id='b1'").fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 0)
+
+
+class TestConsultAdvisor(unittest.TestCase):
+    def test_free_model_answer_used_no_sol_call(self):
+        fake = FakeAdvisorClient({"hy4-flash-free": "free answer"})
+        with patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free", "beam-free"]):
+            answer, model = runner.consult_advisor(fake, "why?")
+        self.assertEqual(answer, "free answer")
+        self.assertEqual(model, "hy4-flash-free")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_free_empty_escalates_to_sol_once(self):
+        fake = FakeAdvisorClient({
+            "hy4-flash-free": "",
+            "beam-free": "",
+            "gpt-6.2-sol": "sol answer",
+        })
+        with patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free", "beam-free"]), \
+             patch.dict(runner.CFG, {"coder_default": "gpt-6.2-sol"}):
+            answer, model = runner.consult_advisor(fake, "why?")
+        self.assertEqual(answer, "sol answer")
+        self.assertEqual(model, "gpt-6.2-sol")
+        self.assertEqual([c[0] for c in fake.calls],
+                         ["hy4-flash-free", "beam-free", "gpt-6.2-sol"])
+
+    def test_rate_limit_skips_to_next_model(self):
+        fake = FakeAdvisorClient({
+            "hy4-flash-free": llm.Failure("RATE_LIMITED"),
+            "beam-free": "beam answer",
+        })
+        with patch.object(free_pool, "audit_model_ids",
+                          return_value=["hy4-flash-free", "beam-free"]):
+            answer, model = runner.consult_advisor(fake, "why?")
+        self.assertEqual(answer, "beam answer")
+        self.assertEqual(model, "beam-free")
+
+
+class TestEnsureUserBinOnPath(unittest.TestCase):
+    def test_prepends_and_is_idempotent(self):
+        home_bin = str(Path.home() / ".local" / "bin")
+        if not Path(home_bin).is_dir():
+            self.skipTest("no ~/.local/bin on this machine")
+        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=False):
+            added = envcheck.ensure_user_bin_on_path()
+            self.assertIn(home_bin, added)
+            parts = os.environ["PATH"].split(os.pathsep)
+            self.assertIn(home_bin, parts)
+            self.assertLess(parts.index(home_bin), parts.index("/usr/bin"))
+            added_again = envcheck.ensure_user_bin_on_path()
+            self.assertEqual(added_again, [])
+            self.assertEqual(os.environ["PATH"].count(home_bin), 1)
+
+
+class TestEmptyModelResponse(unittest.TestCase):
+    """A model returning an empty response (content None) must not crash.
+
+    Regression for the M1 L1 audit (2026-12-01): hy4-flash-free returned
+    an empty response, structured() called .strip() on None and raised
+    AttributeError, which blocked the task as a dispatch failure instead
+    of going through the INVALID_SCHEMA path.
+    """
+
+    def _verdict(self, obj):
+        if not isinstance(obj, dict) or obj.get("verdict") not in ("PASS", "FAIL"):
+            raise ValueError("invalid verdict")
+        return obj
+
+    def test_none_response_raises_invalid_schema_not_attribute_error(self):
+        with self.assertRaises(llm.Failure) as ctx:
+            llm.structured(lambda prompt: None, "prompt",
+                           self._verdict)
+        self.assertEqual(str(ctx.exception), "INVALID_SCHEMA")
+
+    def test_empty_string_response_raises_invalid_schema(self):
+        with self.assertRaises(llm.Failure) as ctx:
+            llm.structured(lambda prompt: "", "prompt", self._verdict)
+        self.assertEqual(str(ctx.exception), "INVALID_SCHEMA")
+
+    def test_valid_json_still_parses(self):
+        result = llm.structured(
+            lambda prompt: '{"verdict": "PASS"}', "prompt", self._verdict)
+        self.assertEqual(result["verdict"], "PASS")
+
+
+if __name__ == "__main__":
+    unittest.main()

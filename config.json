@@ -1,0 +1,94 @@
+{
+  "planner_model": "glm-5.3",
+  "auditor_l1_model": "hy4-flash-free",
+  "auditor_l1_fallback_models": [
+    "beam-free",
+    "deepseek-v4.1-flash"
+  ],
+  "opencode_coder_models": [
+    "glm-5.3",
+    "deepseek-v4.1-flash"
+  ],
+  "coder_default": "gpt-6.2-sol",
+  "coder_heavy": "gpt-6.2-astra",
+  "unattended_until": "2026-11-30T08:00:00+08:00",
+  "max_opencode_list_cost_per_day": 5.0,
+  "max_opencode_list_cost_per_day_hard": 6.5,
+  "max_plan_rounds_per_project_per_day": 6,
+  "max_plan_attempts_per_project_per_day": 6,
+  "max_l2_cost_per_day": 1.5,
+  "max_plan_no_output_streak": 2,
+  "progress_check_interval_sec": 60,
+  "progress_fuse_cost_threshold": 0.5,
+  "max_task_dispatch_failures": 3,
+  "max_resolve_retries": 2,
+  "l1_skip_max_diff_lines": 30,
+  "batch_audit_trigger_count": 6,
+  "max_consecutive_blocked": 3,
+  "go_max_output_tokens": 8192,
+  "go_request_timeout_sec": 300,
+  "go_budget_rate_ceiling_per_million": 10.0,
+  "go_budget_rates_per_million": {
+    "hy4-flash-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "beam-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "hungerg-free": {
+      "input": 0.0,
+      "output": 0.0
+    },
+    "deepseek-v4.1-flash": {
+      "input": 0.6,
+      "output": 2.4
+    },
+    "glm-5.3-flash": {
+      "input": 0.3,
+      "output": 1
+    },
+    "glm-5.3": {
+      "input": 2,
+      "output": 5.5
+    }
+  },
+  "ci_provider": "ssk",
+  "allow_mock_ci": false,
+  "github_repo": "",
+  "ssk_provider_enabled": true,
+  "ssk_machine_id": "YOUR_SSK_MACHINE_ID",
+  "ci_workflow": "verify.yml",
+  "explore_cooldown_seconds": 86400,
+  "explore_max_ideas_per_round": 3,
+  "explore_min_ideas": 15,
+  "once_cycle_max_seconds": 1500,
+  "once_max_units": 2,
+  "once_min_remaining_seconds": 300,
+  "reviewer_max_per_task": 2,
+  "reviewer_max_paid_per_day": 0.5,
+  "resume_brief_max_chars": 2000,
+  "free_model_pool_file": "free_model_pool.json",
+  "ci_verify_allowlist": [
+    "cd frontend && npx tsc --noEmit",
+    "rg -q 'PublicationPage' frontend/src && git diff --check HEAD -- frontend/src",
+    "d=$(mktemp -d /tmp/m1-tests.XXXXXXXX) && trap '[ -O \"$d\" ] && find \"$d\" -mindepth 1 -delete; rmdir \"$d\"' EXIT && cp -R frontend \"$d/frontend\" && cd \"$d/frontend\" && npm ci --cache \"$d/npm-cache\" && npm test > \"$d/tests.log\" && rg -q '^# pass 196$' \"$d/tests.log\" && rg -q '^# fail 0$' \"$d/tests.log\"",
+    "test -z \"$(git status --porcelain)\" && d=$(mktemp -d /tmp/m1-final.XXXXXXXX) && trap '[ -O \"$d\" ] && find \"$d\" -mindepth 1 -delete; rmdir \"$d\"' EXIT && git archive --output=\"$d/source.tar\" HEAD && tar -xf \"$d/source.tar\" -C \"$d\" && cd \"$d/frontend\" && export npm_config_cache=\"$d/npm-cache\" && npm ci && npx tsc --noEmit && npm test > \"$d/tests.log\" && rg -q '^# tests 196$' \"$d/tests.log\" && rg -q '^# pass 196$' \"$d/tests.log\" && rg -q '^# fail 0$' \"$d/tests.log\" && npm run build && test -s dist/index.html",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"PromptsTab.tsx\" && node --test tests/aiServiceDrafts.test.ts tests/aiServices.test.ts",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"ClickSpark.tsx\" && ! grep -Eq \"useAnimation|sparkId\" src/components/ui/animated/ClickSpark.tsx",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"IndependentModulesPage.tsx\" && test \"$(grep -c 'taskId:' src/pages/IndependentModulesPage/IndependentModulesPage.tsx)\" -ge 4",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"AnimatedButton.tsx\"",
+    "cd frontend && npm ls @radix-ui/react-tooltip > /tmp/d5-npm-ls.log && ! npx tsc --noEmit | grep -q \"react-tooltip\" && cd .. && test \"$(git diff --name-only HEAD | wc -l)\" -eq 2",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"UsageSummary\\|GetUsageSummary\" && ! grep -rniE \"刊例|参考价\" src/components/settings/providers/UsageTab.tsx src/features/settings/settingsSummaries.ts src/services/productApi.ts src/features/settings/SettingsPage.tsx",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"ConnectionTab.tsx\\|ProvidersCategory.tsx\" && grep -q \"summary\" src/components/settings/providers/ConnectionTab.tsx && grep -q \"summary\" src/features/settings/SettingsPage.tsx",
+    "cd frontend && ! npx tsc --noEmit | grep -q \"IndependentModulesPage.tsx\" && test \"$(grep -c 'startModulePipelineTranslate' src/pages/IndependentModulesPage/IndependentModulesPage.tsx)\" -ge 3 && test \"$(grep -c 'taskId:' src/pages/IndependentModulesPage/IndependentModulesPage.tsx)\" -ge 6",
+    "cd frontend && npx tsc --noEmit && npm test -- --run tests/settingsNavigation.test.ts",
+    "cd frontend && npm test",
+    "cd frontend && npm ci && npx tsc --noEmit && npm test",
+    "cd frontend && npm run build"
+  ],
+  "max_plan_refunds_per_project_per_day": 6,
+  "max_plan_actual_attempts_per_project_per_day": 12,
+  "max_transport_refunds_per_project_per_day": 3
+}

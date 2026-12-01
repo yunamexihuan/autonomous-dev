@@ -1,0 +1,30 @@
+# Runtime data: never versioned.
+state.db
+state.db-wal
+state.db-shm
+state.db.bak-*
+ci-runs/
+ssk-work/
+*.pid
+*.lock
+*.log
+logs/
+.venv/
+__pycache__/
+backup_v1/
+.agents/
+.aws/
+.codex/
+# Secrets and credentials.
+*.pem
+*.key
+secrets.env
+*.env
+# Historical pipeline working notes (kept on disk, not source).
+step*.md
+step*.json
+*_last_msg.*
+summary.md
+acceptance_report_step2.md
+env_probe.json
+tasks.json
