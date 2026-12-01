@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## v0.4-open — 2026-12-01 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.4 (base `local_runner`
+  `6411f2e`, 2 commits past v0.3 base `87260b8`):
+  `fce867c` Problem Solver: acceptance-contract dispute detection and arbitration.
+  `6411f2e` Problem Solver: dispute covers the contract, not just the task id.
+- Added: `knowledge/faults/acceptance-dispute-arbitration-20261201.md`
+  (M3 dispute: the advisor diagnosed the acceptance contract as
+  wrong, the planner accepted it, but the replacement inherited the
+  disputed verify_cmd; a planner already in flight created a fresh
+  task with the same contract; arbitration by Astra + independent
+  Codex advisor; corrected contract is tsc + behavioral tests).
+- Public review: scanned the changed files for machine IDs, GitHub
+  usernames, real names, emails, Drive IDs, instabox domain, Bearer
+  tokens, and `sk-`/`ghp_` patterns — 0 real hits (2 pattern matches,
+  both the pre-existing config key `l1_skip_max_diff_lines`, a false
+  positive). No product source, no live state, no credentials.
+
 ## v0.3-open — 2026-12-01 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.3 (base `local_runner`

@@ -148,6 +148,153 @@ def arbitrate(client, mandate, detail):
         return {"action": "skip", "reason": "arbiter output unparseable; skipping to keep the pipeline moving", "narrow": {}}
 
 
+def arbitrate_contract(client, evidence):
+    """Arbiter verdict on an acceptance-contract dispute.
+
+    Reuses the Astra final-arbiter call path (coder_heavy, stage
+    'final') and the {action, reason, narrow} verdict shape. The
+    mandate is a contract dispute, not a stuck coder: the arbiter
+    judges from the evidence whether the acceptance command actually
+    measures the business goal. The advisors' diagnoses are evidence,
+    not fact -- the arbiter must verify them against the call graph,
+    diffs, and failure evidence in the package. fix with a
+    narrow.verify_cmd proposes the corrected contract; fix with an
+    empty narrow upholds the contract and states the concrete fix the
+    coder must make; narrow reduces scope; skip abandons the task.
+    Returns the verdict dict.
+    """
+    prompt = ("You are the final arbiter for an acceptance-contract dispute "
+              "in unattended mode. A task has repeatedly failed its "
+              "acceptance command, and advisor diagnoses claim the "
+              "command's quantity requirements do not match the real call "
+              "graph. Do NOT take the advisors' word for it: judge from the "
+              "evidence below (business goal, actual call graph, candidate "
+              "diffs, failure evidence). Return only JSON "
+              '{"action": "fix"|"narrow"|"skip", "reason": "...", "narrow": {...}}. '
+              "In reason, answer each: (1) does the quantity requirement "
+              "truly correspond to the business function; (2) can the "
+              "legitimate call sites cover all business branches; (3) is "
+              "there a real omission; (4) does the acceptance contract "
+              "conflict with the construction requirements; (5) how should "
+              "the real business goal be verified, not just by counting "
+              "code occurrences. fix: the contract is wrong and narrow must "
+              "carry the corrected verify_cmd (an authorized acceptance "
+              "form, never trivial like true) plus prompt_add for the "
+              "replacement task; or the contract is right and reason states "
+              "the concrete fix the coder must make. narrow: reduce scope; "
+              "narrow may carry allowed_files (list, subset of current "
+              "scope only), verify_cmd (string), prompt_add (string). skip: "
+              "abandon the task; reason explains why. "
+              "Evidence:\n" + evidence)
+    try:
+        raw = client.call(CFG["coder_heavy"], "final", prompt)
+        raw = re.sub(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$", "", raw.strip())
+        return arbiter_decision(json.loads(raw))
+    except Failure:
+        raise
+    except (KeyError, ValueError, TypeError):
+        return {"action": "skip", "reason": "arbiter output unparseable; skipping to keep the pipeline moving", "narrow": {}}
+
+
+_CONTRACT_QUESTION_PHRASES = (
+    "proxy", "proxies",
+    "does not match the real", "do not match the real",
+    "doesn't match the real", "not match the real call graph",
+    "quantity check", "quantity requirement",
+    "occurrence counter", "occurrence counters",
+    "counting code occurrences", "count code occurrences",
+    "do not use occurrence counters",
+)
+
+
+def _contract_questioned(text):
+    """True when an advisor diagnosis questions the acceptance contract
+    itself (not just the fix): it calls the quantity requirement a
+    proxy, or says it does not match the real call graph."""
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in _CONTRACT_QUESTION_PHRASES)
+
+
+def _open_acceptance_dispute(db, project_id, task, reason):
+    """Flag a task as an acceptance-contract dispute and stop coding
+    retries on it. The task is set blocked with an ACCEPTANCE_DISPUTE
+    marker (the planner only replans replan_requested tasks, and
+    problem_solve skips dispute-flagged tasks), the candidate work and
+    failure evidence are kept, and an acceptance_dispute event records
+    the reason. Other tasks without a dependency on it can continue.
+    This is the controlled entry to the dispute process: it only opens
+    when concrete evidence shows the contract may be wrong. The status
+    is forced to blocked here (not assumed): a fresh pending task
+    carrying the same disputed contract must be stopped too, not just
+    a task that is already blocked."""
+    marker = f"ACCEPTANCE_DISPUTE: {reason[:500]}"
+    db.execute("""UPDATE tasks SET status='blocked', replan_requested=0, last_error=?,
+        updated_at=CURRENT_TIMESTAMP WHERE id=?""", (marker, task["id"]))
+    db.execute("INSERT INTO events(project_id,task_id,stage,summary) VALUES(?,?,?,?)",
+               (project_id, task["id"], "acceptance_dispute", reason[:600]))
+    db.execute("UPDATE projects SET consecutive_blocked=0 WHERE id=?", (project_id,))
+
+
+def _disputed_contract_task(db, project_id, task):
+    """True when another task in this project carries an open
+    ACCEPTANCE_DISPUTE marker with an identical verify_cmd. The dispute
+    is about the contract, not the task id: a planner already in flight
+    when the dispute opens can emit a fresh task with the same disputed
+    contract after the dispute opens, and dispatch must refuse it until
+    arbitration resolves the dispute. Clearing the markers on
+    resolution lifts the guard automatically."""
+    verify_cmd = task["verify_cmd"] if "verify_cmd" in task.keys() else None
+    if not verify_cmd:
+        return False
+    row = db.execute("""SELECT id FROM tasks WHERE project_id=? AND id<>?
+        AND last_error LIKE 'ACCEPTANCE_DISPUTE:%' AND verify_cmd=?
+        LIMIT 1""", (project_id, task["id"], verify_cmd)).fetchone()
+    return row is not None
+
+
+def _lineage_prior_contract_questioned(db, task):
+    """True when an ancestor in this task's replacement lineage already
+    carries an advisor diagnosis that questions the acceptance
+    contract. The diagnosis lives in the ancestor's replan guidance
+    (its last_error) or in a problem_solve / replan event summary."""
+    lineage = _lineage_ids(db, task["id"])
+    ancestors = lineage[1:]
+    if not ancestors:
+        return False
+    placeholders = ",".join("?" * len(ancestors))
+    texts = []
+    for r in db.execute(
+            f"SELECT last_error FROM tasks WHERE id IN ({placeholders})",
+            tuple(ancestors)):
+        texts.append(r["last_error"] or "")
+    for r in db.execute(
+            f"SELECT summary FROM events WHERE task_id IN ({placeholders}) "
+            "AND stage IN ('problem_solve','replan')",
+            tuple(ancestors)):
+        texts.append(r["summary"] or "")
+    return any(_contract_questioned(text) for text in texts)
+
+
+def _maybe_open_dispute(db, p, t, kind, last_error, answer, model):
+    """Open a controlled acceptance dispute when this advisor diagnosis
+    questions the contract and a prior diagnosis in the lineage already
+    did. Two independent diagnoses both doubting the contract is the
+    concrete evidence that opens the dispute process. Returns True when
+    a dispute was opened (the caller must not replan); False otherwise."""
+    if not _contract_questioned(answer):
+        return False
+    if not _lineage_prior_contract_questioned(db, t):
+        return False
+    reasoning = (f"contract dispute: advisor ({model}) questioned the "
+                 "acceptance contract and a prior diagnosis in this lineage "
+                 "already did; opening a controlled dispute instead of "
+                 "another replan")
+    _open_acceptance_dispute(db, p["id"], t,
+                             f"{reasoning}. Advisor diagnosis: {answer[:300]}")
+    _record_problem_solve(db, p["id"], t["id"], kind, "dispute", last_error, reasoning)
+    return True
+
+
 def allowed_hit(path, allowed):
     path = str(path).replace("\\", "/")
     for pattern in allowed:
@@ -3032,6 +3179,9 @@ def problem_solve(db, p):
     for row in rows:
         t = dict(row)
         last_error = t["last_error"] or ""
+        if last_error.startswith("ACCEPTANCE_DISPUTE:"):
+            # Awaiting arbitration; do not re-solve or replan it.
+            continue
         if not _problem_solve_guard(db, t, p):
             continue
         if _problem_solve_one(db, p, t, last_error):
@@ -3084,6 +3234,8 @@ def _problem_solve_one(db, p, t, last_error):
         client = Clients(db, p, t["id"])
         answer, model = consult_advisor(client, question)
         if answer:
+            if _maybe_open_dispute(db, p, t, kind, last_error, answer, model):
+                return False
             action = "replan"
             reasoning = (f"strategy failure: same {kind} root cause recurred "
                          f"{prior_count + 1} times in this lineage; advisor "
@@ -3172,6 +3324,8 @@ def _problem_solve_one(db, p, t, last_error):
         client = Clients(db, p, t["id"])
         answer, model = consult_advisor(client, question)
         if answer:
+            if _maybe_open_dispute(db, p, t, kind, last_error, answer, model):
+                return False
             action = "replan"
             reasoning = (f"code_verify: verify failed 3 times; advisor ({model}) diagnosed "
                          "the cause, so a replacement task carrying its concrete next "
@@ -3280,6 +3434,19 @@ def dispatch_project(db, p):
         return False
     try:
         if t:
+            if _disputed_contract_task(db, p["id"], t):
+                # Same acceptance contract as an open dispute: refuse
+                # dispatch and flag this task disputed too. The dispute
+                # is about the contract, not the task id, so a fresh
+                # task emitted by a planner already in flight must not
+                # restart the stopped retries. Flagging it counts as
+                # work done, so no planning runs in this cycle either.
+                _open_acceptance_dispute(
+                    db, p["id"], dict(t),
+                    "same acceptance contract as an open dispute; "
+                    "dispatch refused until arbitration resolves it")
+                db.commit()
+                return True
             task(db,p,t)
             return True
         if running:

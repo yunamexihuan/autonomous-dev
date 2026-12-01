@@ -503,5 +503,188 @@ class TestStrategyFailure(ProblemSolverBase):
         self.assertNotIn("STRATEGY-FAILURE", row["last_error"])
 
 
+class TestAcceptanceDispute(ProblemSolverBase):
+    """Acceptance-contract dispute (2026-12-01): when two advisor
+    diagnoses both question the contract, the pipeline must stop
+    replanning coding tasks and open a controlled dispute for
+    arbitration instead."""
+
+    def test_contract_questioned_phrases(self):
+        self.assertTrue(runner._contract_questioned(
+            "the >=3 counters are proxies that do not match the real call graph"))
+        self.assertTrue(runner._contract_questioned(
+            "do not use occurrence counters as acceptance"))
+        self.assertTrue(runner._contract_questioned(
+            "the quantity requirement does not match the real call graph"))
+        self.assertFalse(runner._contract_questioned(
+            "the coder forgot to install the dependency"))
+        self.assertFalse(runner._contract_questioned(
+            "the fix misses the null check in the handler"))
+        self.assertFalse(runner._contract_questioned(""))
+
+    def test_problem_solve_skips_dispute_flagged_task(self):
+        self.add_blocked_prereq(
+            last_error="ACCEPTANCE_DISPUTE: verify_cmd quantity "
+                       "requirements disputed; arbitration pending")
+        self.assertFalse(runner.problem_solve(self.db, self.project))
+        n = self.db.execute(
+            "SELECT count(*) FROM events WHERE stage='problem_solve'"
+        ).fetchone()[0]
+        self.assertEqual(n, 0)
+        row = self.db.execute(
+            "SELECT status, replan_requested FROM tasks WHERE id='b1'"
+        ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 0)
+
+    def test_open_dispute_marks_task_and_records_event(self):
+        task = self.add_blocked_prereq(last_error="TASK_ERROR: verify exit 1")
+        runner._open_acceptance_dispute(
+            self.db, 1, dict(task), "contract disputed by two diagnoses")
+        row = self.db.execute(
+            "SELECT status, replan_requested, last_error FROM tasks WHERE id='b1'"
+        ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 0)
+        self.assertTrue(row["last_error"].startswith("ACCEPTANCE_DISPUTE:"))
+        ev = self.db.execute(
+            "SELECT stage, summary FROM events WHERE task_id='b1' AND "
+            "stage='acceptance_dispute'").fetchone()
+        self.assertIsNotNone(ev)
+        self.assertIn("contract disputed", ev["summary"])
+
+    def _lineage_with_prior_questioning(self):
+        """old (skipped, replan guidance questions the contract) ->
+        new (blocked, verify failure)."""
+        self.add_task(tid="old1", title="old task", status="skipped")
+        self.db.execute(
+            "UPDATE tasks SET last_error=? WHERE id='old1'",
+            ("problem_solve STRATEGY-FAILURE replan: advisor (deepseek) "
+             "diagnosis: the >=3 counters are proxies that do not match "
+             "the real call graph",))
+        self.add_blocked_prereq(blocked_id="new1", pending_id="p1",
+                                last_error="TASK_ERROR: verify exit 1")
+        self.db.execute(
+            "INSERT INTO task_replacements VALUES('old1', 'new1')")
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE id='new1'").fetchone()
+
+    def test_second_questioning_diagnosis_opens_dispute(self):
+        task = self._lineage_with_prior_questioning()
+        opened = runner._maybe_open_dispute(
+            self.db, self.project, dict(task), "code_verify",
+            task["last_error"],
+            "the six branches are not literal call sites; the quantity "
+            "check is a proxy that does not match the real call graph",
+            "deepseek-v4.1-flash")
+        self.assertTrue(opened)
+        row = self.db.execute(
+            "SELECT replan_requested, last_error FROM tasks WHERE id='new1'"
+        ).fetchone()
+        self.assertEqual(row["replan_requested"], 0)
+        self.assertTrue(row["last_error"].startswith("ACCEPTANCE_DISPUTE:"))
+        summary = self.db.execute(
+            "SELECT summary FROM events WHERE task_id='new1' AND "
+            "stage='problem_solve' ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("contract dispute", summary)
+        self.assertIn("dispute", summary)
+
+    def test_first_questioning_diagnosis_does_not_open_dispute(self):
+        task = self.add_blocked_prereq(last_error="TASK_ERROR: verify exit 1")
+        opened = runner._maybe_open_dispute(
+            self.db, self.project, dict(task), "code_verify",
+            task["last_error"],
+            "the quantity check is a proxy that does not match the real "
+            "call graph",
+            "deepseek-v4.1-flash")
+        self.assertFalse(opened)
+        row = self.db.execute(
+            "SELECT replan_requested FROM tasks WHERE id='b1'"
+        ).fetchone()
+        self.assertEqual(row["replan_requested"], 0)
+
+    def test_open_dispute_forces_pending_task_blocked(self):
+        # _open_acceptance_dispute must force status blocked, not assume
+        # the task is already blocked: a fresh pending task carrying the
+        # same disputed contract (fe3c, created by a planner already in
+        # flight when the 29a8-0 dispute opened) was flagged with the
+        # marker but stayed pending until its status was fixed.
+        task = self.add_task(tid="fresh", title="fresh task",
+                             status="pending")
+        runner._open_acceptance_dispute(
+            self.db, 1, dict(task), "same disputed contract")
+        row = self.db.execute(
+            "SELECT status, replan_requested, last_error FROM tasks "
+            "WHERE id='fresh'").fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["replan_requested"], 0)
+        self.assertTrue(row["last_error"].startswith("ACCEPTANCE_DISPUTE:"))
+
+    def test_disputed_contract_task_matches_same_verify_cmd(self):
+        contract = "cd frontend && test \"$(grep -c x f)\" -ge 3"
+        self.add_task(tid="old", title="old", verify_cmd=contract,
+                      status="blocked")
+        self.db.execute(
+            "UPDATE tasks SET last_error='ACCEPTANCE_DISPUTE: counts "
+            "disputed' WHERE id='old'")
+        same = self.add_task(tid="new", title="new", verify_cmd=contract,
+                             status="pending")
+        self.assertTrue(runner._disputed_contract_task(
+            self.db, 1, dict(same)))
+        other = self.add_task(tid="other", title="other",
+                              verify_cmd="true", status="pending")
+        self.assertFalse(runner._disputed_contract_task(
+            self.db, 1, dict(other)))
+        # The disputed task itself is not its own match.
+        old = self.db.execute(
+            "SELECT * FROM tasks WHERE id='old'").fetchone()
+        self.assertFalse(runner._disputed_contract_task(
+            self.db, 1, dict(old)))
+
+    def test_dispatch_refuses_fresh_task_with_disputed_contract(self):
+        contract = "cd frontend && test \"$(grep -c x f)\" -ge 3"
+        self.add_task(tid="old", title="old", verify_cmd=contract,
+                      status="blocked")
+        self.db.execute(
+            "UPDATE tasks SET last_error='ACCEPTANCE_DISPUTE: counts "
+            "disputed' WHERE id='old'")
+        self.add_task(tid="new", title="new", verify_cmd=contract,
+                      status="pending")
+        dispatched = runner.dispatch_project(self.db, self.project)
+        self.assertTrue(dispatched)
+        row = self.db.execute(
+            "SELECT status, last_error FROM tasks WHERE id='new'"
+        ).fetchone()
+        self.assertEqual(row["status"], "blocked")
+        self.assertTrue(row["last_error"].startswith("ACCEPTANCE_DISPUTE:"))
+        codes = self.db.execute(
+            "SELECT count(*) FROM events WHERE task_id='new' AND "
+            "stage='code'").fetchone()[0]
+        self.assertEqual(codes, 0)
+
+    def test_arbitrate_contract_parses_verdict(self):
+        fake = FakeAdvisorClient({
+            "gpt-6.2-astra": '{"action": "fix", "reason": "the quantity '
+            'requirement does not match the call graph; two sites cover '
+            'six branches via a shared helper", "narrow": {"verify_cmd": '
+            '"cd frontend && npm test", "prompt_add": "verify the six '
+            'paths"}}',
+        })
+        with patch.dict(runner.CFG, {"coder_heavy": "gpt-6.2-astra"}):
+            verdict = runner.arbitrate_contract(fake, "evidence text")
+        self.assertEqual(verdict["action"], "fix")
+        self.assertIn("does not match", verdict["reason"])
+        self.assertEqual(verdict["narrow"]["verify_cmd"],
+                         "cd frontend && npm test")
+        self.assertEqual(fake.calls[0][1], "final")
+
+    def test_arbitrate_contract_unparseable_returns_skip(self):
+        fake = FakeAdvisorClient({"gpt-6.2-astra": "not json at all"})
+        with patch.dict(runner.CFG, {"coder_heavy": "gpt-6.2-astra"}):
+            verdict = runner.arbitrate_contract(fake, "evidence text")
+        self.assertEqual(verdict["action"], "skip")
+        self.assertIn("unparseable", verdict["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()
