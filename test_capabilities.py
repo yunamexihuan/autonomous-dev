@@ -277,5 +277,33 @@ class ParseNodeTestOutputTests(unittest.TestCase):
             capabilities.parse_node_test_output("Could not find 'tests/x.test.ts'\n")
 
 
+class RequiresGitMetadataTests(unittest.TestCase):
+    """SSK work copies never contain .git, so any `git` invocation in a
+    verify command is guaranteed to fail there (2026-12-02)."""
+
+    def test_git_commands_detected(self):
+        for cmd in (
+            "git status",
+            "rg -q 'PublicationPage' frontend/src && git diff --check HEAD -- frontend/src",
+            'test -z "$(git status --porcelain)"',
+            'cd frontend && test "$(git diff --name-only HEAD | wc -l)" -eq 2',
+            "git archive --output=\"x.tar\" HEAD",
+            "(git rev-parse HEAD)",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(capabilities.requires_git_metadata(cmd))
+
+    def test_non_git_commands_not_flagged(self):
+        for cmd in (
+            "rg -q 'PublicationPage' frontend/src",
+            "cd frontend && npm ci && npx tsc --noEmit && npm test",
+            "echo git",
+            "rg -q git frontend/src",
+            "",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(capabilities.requires_git_metadata(cmd))
+
+
 if __name__ == "__main__":
     unittest.main()

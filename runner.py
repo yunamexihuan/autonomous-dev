@@ -115,6 +115,11 @@ ENV_FAILURE_MARKERS = (
     "Cannot find module",
     "ModuleNotFoundError",
     "No module named",
+    # Git metadata missing (2026-12-02): a verify command that needs .git
+    # can never pass on SSK, whose work copies never contain it. This is
+    # an acceptance-environment incompatibility, never a product defect.
+    "Could not access 'HEAD'",
+    "not a git repository",
 )
 
 
@@ -1602,6 +1607,16 @@ def task(db,p,t):
         db.execute("INSERT INTO events(project_id,task_id,stage,summary) VALUES(?,?,'env_blocked',?)",
                    (p["id"], t["id"], f"preflight failed: {env_err}; zero model calls, no retry consumed"))
         return finish(db, p, t, "blocked", f"ENV_BLOCKED: {env_err}")
+    # Acceptance-prerequisite check (2026-12-02): an SSK verify command
+    # that invokes `git` can never pass, because SSK work copies never
+    # contain .git. Block the task here (before any model call) so
+    # Problem Solver can request a contract revision instead of burning
+    # three SSK runs on a doomed command. Git checks belong in the
+    # trusted control layer; the SSK command must be git-free.
+    if str(CFG.get("ci_provider")) == "ssk" and capabilities.requires_git_metadata(t["verify_cmd"]):
+        db.execute("INSERT INTO events(project_id,task_id,stage,summary) VALUES(?,?,'env_blocked',?)",
+                   (p["id"], t["id"], "SSK verify command requires Git metadata but SSK work copies never contain .git; move Git checks to the trusted control layer"))
+        return finish(db, p, t, "blocked", "ENV_BLOCKED: SSK verify command requires Git metadata (invokes 'git'), but SSK work copies never contain .git; move Git checks to the trusted control layer")
     db.execute("UPDATE tasks SET status='running' WHERE id=?", (t["id"],))
     mandate_keys = ("title","prompt","verify_cmd","allowed_files_json")
     mandate = json.dumps({k:(allowed_json if k=="allowed_files_json" else t[k]) for k in mandate_keys},ensure_ascii=False)

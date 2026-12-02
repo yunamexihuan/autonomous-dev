@@ -254,6 +254,24 @@ def is_allowed_verify(verify_cmd: str, allowlist, cwd: str) -> bool:
     return False
 
 
+# `git` as a command word: at the start, after a shell operator, or
+# inside $()/backticks. A plain word such as `echo git` or a filename
+# containing "git" does not match, so this is not a substring search.
+_GIT_CMD_RE = re.compile(r'(^|[;&|()]\s*|`\s*)\bgit\b')
+
+
+def requires_git_metadata(verify_cmd: str) -> bool:
+    """Return True if the verify command invokes `git`.
+
+    SSK work copies never contain .git (the assembler refuses it), so
+    any `git` invocation in a verify command is guaranteed to fail on
+    SSK. This is a deterministic acceptance-prerequisite check: it
+    finds the problem before dispatch instead of after three failed
+    SSK runs. No shell is executed; the command text is only scanned.
+    """
+    return bool(_GIT_CMD_RE.search(verify_cmd or ""))
+
+
 def _run_tsc(cwd: str) -> tuple[int, str, str]:
     """Run tsc via subprocess parameter list (no shell). Returns
     (returncode, stdout, stderr). Distinguishes 'tool cannot run'

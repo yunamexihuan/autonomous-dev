@@ -1,5 +1,5 @@
 {
-  "confirmed_at": "2026-12-01T10:16:27.853000+00:00",
+  "confirmed_at": "2026-12-01T16:39:43.835186+00:00",
   "source": "opencode-go list-models (go.monthly_usage null) + live probe (list_cost 0)",
   "models": [
     {
@@ -11,8 +11,8 @@
       "list_cost": 0,
       "probe": {
         "prompt_tokens": 58,
-        "completion_tokens": 40,
-        "latency_ms": 5674,
+        "completion_tokens": 33,
+        "latency_ms": 8521,
         "json_ok": true
       }
     }

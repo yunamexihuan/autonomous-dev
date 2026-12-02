@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v0.5-open — 2026-12-02 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.5 (base `local_runner`
+  `e7e472c`, 2 commits past v0.4 base `6411f2e`):
+  `2473ac0` Acceptance prerequisite check: reject git-dependent SSK verify commands before dispatch.
+  `e7e472c` Free model pool refresh (2026-12-01 re-confirmation).
+- Synced files: `capabilities.py`, `runner.py`, `config.json`,
+  `test_capabilities.py`, `free_model_pool.json`.
+- Added: `knowledge/faults/acceptance-env-no-git-20261202.md`
+  (SSK work copies never contain .git, so git-dependent verify
+  commands are rejected before dispatch; T0 and d469 contracts
+  revised to git-free forms).
+- Regression 334/334 (332 + 2 new `RequiresGitMetadataTests`).
+
 ## v0.4-open — 2026-12-01 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.4 (base `local_runner`
