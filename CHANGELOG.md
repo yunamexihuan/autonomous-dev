@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## v0.6-open — 2026-12-02 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.6 (base `local_runner`
+  `ecdb9c5`, 1 commit past v0.5 base `e7e472c`):
+  `ecdb9c5` config: record production TAP acceptance entry (T0-3, user-authorized 2026-12-02).
+- Synced files: `config.json`.
+- TAP acceptance entry: TAP output (`node --test --test-reporter=tap`) with
+  lower-bound checks (`# pass ≥ 202`, `# fail 0`, `# skipped 0`, `# todo 0`,
+  independent ModuleTaskId test `≥ 6`) replaces the exact `# tests 196` /
+  `# pass 196` counts; 202 is the current regression baseline, not a fixed total.
+- Public review: redaction scan of the changed files; fix: `config.json`
+  `ssk_machine_id` in the public tree still carried the real InstaBox machine
+  id although the v0.5 release notes claimed replacement — replaced with
+  `YOUR_SSK_MACHINE_ID` in v0.6-open (scan now finds 0 real machine ids).
+  `test_p0_fixes.py:393` fixture remains the obvious placeholder.
+- Recovery note updated: `AGENTS.md` no longer says pytest is missing —
+  the full suite runs with the runner venv Python
+  (`.venv/bin/python -m unittest discover -s . -p "test_*.py" -q`),
+  334/334 passed in the 2026-12-02 capability inventory.
+- Regression 334/334 (inventory re-run 2026-12-02; no code changed in this sync).
+
 ## v0.5-open — 2026-12-02 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.5 (base `local_runner`

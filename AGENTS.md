@@ -77,8 +77,11 @@ node; GitHub is the code store. GitHub Actions is **not** available
 
 - `bash scripts/verify-backup.sh` (manifest + docs + clean tree).
 - Full test suite: 305/305 was a **historical** pipeline report at commit
-  `38a2625` (2026-12-01), not a result of this backup. Locally there is no
-  pytest (neither system python3 nor the runner venv has it) — record that
-  and verify dependencies + tests in an authorized environment (M3 work).
+  `38a2625` (2026-12-01), not a result of this backup. Run the full suite
+  with the runner venv Python: `.venv/bin/python -m unittest discover -s .
+  -p "test_*.py" -q` — 334/334 passed in the 2026-12-02 capability
+  inventory (85.4s); system python3 lacks the `mcp` module, so the venv
+  Python is required. Full recovery verification still belongs in an
+  authorized environment (M3 work).
 - A frontend build passing does not equal a desktop build passing; an SSK
   execution trace is not an independent tamper-proof acceptance proof.
