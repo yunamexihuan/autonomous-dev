@@ -28,11 +28,11 @@ source outside this repo.
 - Git + `gh` CLI (optional, for pushing your own fork).
 - Full Python dependency list: `DEPENDENCIES.md` (`mcp==2.3.0`,
   `pydantic==2.14.4`, `httpx2==2.16.2`, `uvicorn==0.55.0`, …).
-- **Known gap:** neither system python3 nor the runner venv had `pytest`
-  at export time. The 305/305 full-suite result is a historical pipeline
-  report (commit `38a2625`, 2026-12-01), not a result of this backup.
-  Install test dependencies in the new environment and run the suite
-  there before trusting it (M3 work).
+- **Test runner:** the full suite runs with the runner venv Python
+  (`.venv/bin/python -m unittest discover -s . -p "test_*.py" -q`),
+  334/334 passed in the 2026-12-02 capability inventory. System python3
+  lacks the `mcp` module, so always use the venv Python. Full recovery
+  verification still belongs in an authorized environment (M3 work).
 
 ## 2. Restore the code
 
@@ -123,5 +123,6 @@ long-term credential.
   until the owner sets a new one.
 - No running-state snapshot is included in this public version; start
   from the schema and build state fresh.
-- Local `pytest` was missing at export; test verification must be redone
-  in the new environment.
+- Test suite verified with the runner venv Python
+  (`.venv/bin/python -m unittest discover -s . -p "test_*.py" -q`),
+  334/334 passed (2026-12-02 capability inventory).

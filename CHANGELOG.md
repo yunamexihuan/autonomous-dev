@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## v0.7-open — 2026-12-02 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.7 (base `local_runner`
+  `41a07c7`, 1 commit past v0.6 base `ecdb9c5`, plus doc-only `abeeb4b`/`aa116cc`
+  already captured in staging as `5f474b6`/`7401fc6`):
+  `41a07c7` config: add d469 TAP acceptance entry (floor 202, new-file >=6).
+- Synced files: `config.json`.
+- d469 TAP acceptance entry: TAP output (`node --test --test-reporter=tap`) with
+  lower-bound checks (`# pass ≥ 202`, `# fail 0`, `# skipped 0`, `# todo 0`,
+  independent ModuleTaskId test `≥ 6`) plus the build check (`npm run build` +
+  `test -s dist/index.html`) replaces the disproven exact `# tests 196` /
+  `# pass 196` counts; 202 is the current regression baseline, not a fixed total.
+  The entry also uses an `rm -rf` trap for cleanup (the old `find -delete` trap
+  left a 413MB /tmp dir, filling the 512MB tmpfs).
+- Public review: redaction scan of the changed files; `config.json`
+  `ssk_machine_id` is the `YOUR_SSK_MACHINE_ID` placeholder (0 real machine
+  ids in the public tree). `test_p0_fixes.py:393` fixture remains the obvious
+  33-char placeholder (sequential letters).
+- Recovery note updated: `RECOVERY.md` no longer says pytest is missing —
+  the full suite runs with the runner venv Python
+  (`.venv/bin/python -m unittest discover -s . -p "test_*.py" -q`),
+  334/334 passed in the 2026-12-02 capability inventory.
+- Regression 334/334 (re-run 2026-12-02; no code changed in this sync).
+
 ## v0.6-open — 2026-12-02 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.6 (base `local_runner`
