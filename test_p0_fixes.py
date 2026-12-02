@@ -390,7 +390,9 @@ class EvidenceTests(P0Base):
         self.assertIn("exit_code: 3", details)
 
     def test_t15_invalid_schema_evidence_and_redaction(self):
-        secret = "sk-test-redacted-0123456789abcdef"
+        # Clearly fictional test value: "test" repeated, no entropy.
+        # It is fake by construction (test fixture), not by length alone.
+        secret = "sk-testtesttesttesttesttesttesttesttesttest"
         # P0-03 03C: a 1-task batch is now legitimate, so the schema error
         # is triggered with a 9-task batch (above the 1-8 contract) instead.
         tasks = [dict(title=f"t{i}", tier="normal", prompt="p",

@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## v0.8-open — 2026-12-02 (public research version sync)
+
+- Synced from the private AUTONOMOUS backup v0.8 (base `local_runner`
+  `30191c6`, 1 commit past v0.7 base `41a07c7`):
+  `30191c6` test: replace high-entropy-looking sk- fixture with clearly
+  fictional value (user-authorized 2026-12-02).
+- Synced files: `test_p0_fixes.py`.
+- Fixture replacement: `test_p0_fixes.py:393` in `test_t15` now uses the
+  `sk-` prefix followed by the word "test" repeated nine times — clearly
+  fictional by construction (no entropy). Correction to the v0.7-open
+  note: the previous value was a sequential-alphabet string, not a
+  33-char placeholder, and the v0.6 scan claim of "0 sk- hits" was
+  inaccurate (the fixture was present in the public HEAD). Test
+  semantics preserved: the value still matches the redaction pattern,
+  so the redaction assertion (`[redacted]` present, secret absent)
+  still exercises the same path.
+- Public review (new rule — full-tree scan of the actual to-be-pushed
+  content, not RELEASE-NOTES claims): real machine id 0; long `sk-`
+  pattern 1 hit (the new fictional fixture, by design); `ghp_`/`gho_`
+  key formats 0; Bearer tokens 0; real emails 0 (one regex hit is the
+  `interval@2h.md` cron filename, not an email); Drive web links 0;
+  known Drive folder IDs 0; real personal names 0; `AKIA` /
+  `xox` patterns 0. `config.json` `ssk_machine_id` confirmed as the
+  `YOUR_SSK_MACHINE_ID` placeholder. Scan evidence kept in the sync
+  report; no true values are reproduced here.
+- Regression evidence (honest): `test_p0_fixes` in isolation 25/25
+  passed, including t15. A credible full-suite regression has not
+  completed as valid acceptance yet (full-suite runs fluctuated on
+  environmental grounds); pending suitable resource conditions.
+
 ## v0.7-open — 2026-12-02 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.7 (base `local_runner`
