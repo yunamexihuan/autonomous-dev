@@ -53,7 +53,13 @@ class Step4eTests(unittest.TestCase):
         self.assertEqual(model, runner.CFG["planner_model"])
         self.assertEqual(stage, "L2")
         self.assertIn("/tmp/", prompt)
-        self.assertIn("+Shadow trial goal", prompt)
+        # D3 (2026-12-02): a missing audited commit is treated as no
+        # audited baseline (first-takeover overview), not as a
+        # root-commit diff -- the old "+Shadow trial goal" assertion
+        # encoded the pre-D3 fallback that self-locked planning.
+        self.assertIn("FIRST-TAKEOVER OVERVIEW", prompt)
+        self.assertIn("Shadow trial goal", prompt)
+        self.assertNotIn("+Shadow trial goal", prompt)
         project = self.connection.execute("SELECT * FROM projects WHERE id=1").fetchone()
         self.assertEqual(project["status"], "done")
         self.assertEqual(project["last_audited_sha"],

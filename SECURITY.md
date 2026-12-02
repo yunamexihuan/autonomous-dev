@@ -52,7 +52,7 @@ snapshot was re-scanned after sanitization. Filename checks alone were
   (a real OpenAI secret key of that era is `sk-` + 48 = 51); it ends in
   `6789`; it exists only inside that redaction test.
 - Handling in **this public version**: the value was replaced with the
-  obvious placeholder `sk-test-redacted-0123456789abcdef`, so the test
+  obvious placeholder `<redacted>`, so the test
   still exercises redaction without publishing a real-format string.
   The original fixture value is **not** reproduced in this repo.
   (In the private backup it was kept as-is and recorded; if the owner

@@ -1,0 +1,4 @@
+# Fictional values the pre-release pattern scan must ignore.
+# These are test fixtures by design -- clearly fictional, never real
+# credentials. One exact value per line.
+sk-testtesttesttesttesttesttesttesttest

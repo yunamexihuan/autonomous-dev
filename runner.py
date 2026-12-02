@@ -1988,7 +1988,7 @@ def _reset_day_counters_if_needed(db, project_id, today):
     if row["plan_attempt_date"] != today:
         db.execute("""UPDATE projects SET plan_attempts_today=0,plan_refunds_today=0,
           plan_productive_today=0,plan_transport_failures_today=0,
-          plan_attempt_date=? WHERE id=?""",
+          plan_attempt_date=?,plan_refund_date=NULL WHERE id=?""",
                    (today, project_id))
 
 
@@ -2048,7 +2048,10 @@ def _record_plan_attempt(db, project_id, attempt_id, kind):
     the project), 'empty' (a completed plan produced no new tasks: ALL_DONE
     with pending work, or only duplicates of live tasks), 'invalid'
     (INVALID_SCHEMA), 'transport' (a call failed before returning a usable
-    plan: PLATFORM_ERROR, timeout, 429, budget refusal, git error, ...).
+    plan: PLATFORM_ERROR, timeout, 429, git error, ...), 'budget' (a budget
+    precheck refused the call: L2_BUDGET_EXCEEDED / BUDGET_EXCEEDED --
+    deterministic, $0, never refunded, never grows the streak; D4 stops
+    identical repeats).
 
     Dynamic quota refunds (GPT 2026-12-01, R1-R4): a productive plan
     refunds its ATTEMPT (the round counter is not refunded -- it stays a
@@ -2087,6 +2090,12 @@ def _record_plan_attempt(db, project_id, attempt_id, kind):
             streak, productive = 0, productive + 1
         elif kind == "transport":
             transport += 1
+        elif kind == "budget":
+            # D2/D4: a budget precheck failure consumed the reserved
+            # attempt, but the plan never ran -- no streak growth, no
+            # transport count, no refund (it cost $0, and D4 prevents
+            # identical repeats from consuming further attempts).
+            pass
         else:
             streak += 1
         # --- Refund (R1/R3, idempotent) ---
@@ -2116,9 +2125,19 @@ def _record_plan_attempt(db, project_id, attempt_id, kind):
                                (project_id, attempt_id, "plan_refund",
                                 f"plan refund: attempt {attempt_id} reason={refund_reason}; net quota restored by 1"))
                     refunds += 1
-        db.execute("""UPDATE projects SET plan_no_output_streak=?,plan_productive_today=?,
-          plan_transport_failures_today=?,plan_refunds_today=? WHERE id=?""",
-                   (streak, productive, transport, refunds, project_id))
+        if refund_reason:
+            # D1: record the refund's day alongside the count, so
+            # diagnose_stall (which scopes refunds by plan_refund_date)
+            # reads the same numbers as the quota gate. Production code
+            # never wrote this column before, which made diagnose_stall
+            # always report refunds 0 / net = gross.
+            db.execute("""UPDATE projects SET plan_no_output_streak=?,plan_productive_today=?,
+              plan_transport_failures_today=?,plan_refunds_today=?,plan_refund_date=? WHERE id=?""",
+                       (streak, productive, transport, refunds, today, project_id))
+        else:
+            db.execute("""UPDATE projects SET plan_no_output_streak=?,plan_productive_today=?,
+              plan_transport_failures_today=?,plan_refunds_today=? WHERE id=?""",
+                       (streak, productive, transport, refunds, project_id))
         if row["status"] == "active" and streak >= int(CFG.get("max_plan_no_output_streak", 2)):
             reason = (f"output fuse: {streak} consecutive completed planning attempts "
                       "produced no valid tasks")
@@ -2130,6 +2149,171 @@ def _record_plan_attempt(db, project_id, attempt_id, kind):
     except Exception:
         db.rollback()
         raise
+
+
+# D3 (2026-12-02): first-takeover planning must never diff from the root
+# commit. A full-history diff explodes the L2 reservation bound and
+# self-locks planning (last_audited_sha is only set on a real completed
+# plan, so a NULL baseline would otherwise stay NULL forever).
+# Incremental planning keeps the baseline..HEAD diff, capped with an
+# audit record when it is oversized -- never silently truncated.
+MAX_PLAN_DIFF_BYTES = 400_000
+MAX_OVERVIEW_BYTES = 8192
+
+
+def first_takeover_overview(db, p, cwd, head, files, source_count):
+    """Bounded project overview for first-takeover planning (D3).
+
+    Used only when last_audited_sha is NULL. The planner gets the
+    project's goal, structure, key config and recent changes -- never a
+    full-history diff. The result is capped so the L2 reservation bound
+    stays small. Never raises for missing optional inputs.
+    """
+    sections = ["FIRST-TAKEOVER OVERVIEW -- no audited baseline exists for this project. "
+                "This is a BOUNDED overview, not a full history diff and not a complete audit. "
+                "Plan from it; read specific files only as the planning problem requires."]
+    try:
+        goal_text = Path(p["goal_path"]).read_text(errors="replace")[:3000] if p["goal_path"] else ""
+    except Exception:
+        goal_text = ""
+    if goal_text.strip():
+        sections.append("GOAL:\n" + goal_text.strip())
+    suffix_counts = {}
+    for f in files:
+        key = f.suffix.lower() or "(no suffix)"
+        suffix_counts[key] = suffix_counts.get(key, 0) + 1
+    top_suffixes = sorted(suffix_counts.items(), key=lambda kv: -kv[1])[:8]
+    listed = [str(f) for f in files[:100]]
+    structure = (f"STRUCTURE: {len(files)} tracked files, {source_count} source files; "
+                 "by suffix: " + ", ".join(f"{s}={n}" for s, n in top_suffixes))
+    if listed:
+        structure += f"; first {len(listed)} paths: " + ", ".join(listed)
+    sections.append(structure)
+    try:
+        cfg_keys = {k: CFG.get(k) for k in ("planner_model", "max_plan_attempts_per_project_per_day",
+                                            "max_plan_actual_attempts_per_project_per_day",
+                                            "max_l2_cost_per_day") if k in CFG}
+        sections.append("CONFIG: " + json.dumps(cfg_keys, ensure_ascii=False))
+    except Exception:
+        pass
+    try:
+        log = git(cwd, "log", "--oneline", "-10").decode(errors="replace").strip()
+        if log:
+            sections.append("RECENT COMMITS:\n" + log)
+    except Exception:
+        pass
+    try:
+        root = git(cwd, "rev-list", "--max-parents=0", head).decode().splitlines()[-1]
+        stat = git(cwd, "diff", "--stat", root, head).decode(errors="replace").strip()
+        if stat:
+            sections.append("CHANGES SINCE ROOT (stat only, no file contents):\n" + stat[:1500])
+    except Exception:
+        pass
+    overview = "\n".join(sections)
+    if len(overview) > MAX_OVERVIEW_BYTES:
+        overview = overview[:MAX_OVERVIEW_BYTES] + "\n[overview truncated to bound]"
+    return overview
+
+
+def _classify_plan_failure(exc):
+    """D2: classify a planning failure into one of the four evidence
+    categories. Returns (category, record_kind): category is the
+    evidence label for the plan_failure event; record_kind is the
+    _record_plan_attempt kind (counting semantics). A model_call failure
+    counts as transport (the plan never ran, the failure is transient
+    and outside the project's control), except INVALID_SCHEMA, which
+    keeps kind 'invalid' (the plan completed but was unusable)."""
+    s = str(exc)
+    if s in ("L2_BUDGET_EXCEEDED", "BUDGET_EXCEEDED"):
+        return "budget_precheck", "budget"
+    if s == "INVALID_SCHEMA":
+        return "model_call", "invalid"
+    if s == "empty architecture response":
+        return "model_call", "transport"
+    return "transport", "transport"
+
+
+def _plan_fingerprint(head, baseline, model):
+    return f"{(head or '')[:12]}:{(baseline or 'none')[:12]}:{model or ''}"
+
+
+def _identical_budget_precheck(db, p, cwd):
+    """D4: True (returns the fingerprint) when the last planning failure
+    was a budget precheck under identical conditions -- same HEAD,
+    baseline, planner model, same UTC day. The L2 spend can only have
+    grown since, so the precheck would necessarily fail again; do not
+    reserve an attempt for it. Returns None otherwise. Never raises."""
+    try:
+        head = git(cwd, "rev-parse", "HEAD").decode().strip()
+    except Exception:
+        return None
+    fingerprint = _plan_fingerprint(head, p["last_audited_sha"], CFG.get("planner_model"))
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        row = db.execute("""SELECT summary, date(ts) AS d FROM events WHERE project_id=?
+          AND stage='plan_failure' ORDER BY id DESC LIMIT 1""", (p["id"],)).fetchone()
+    except Exception:
+        return None
+    if row is None or row["d"] != today:
+        return None
+    summary = row["summary"] or ""
+    if "category=budget_precheck" not in summary:
+        return None
+    if f"fingerprint={fingerprint}" not in summary:
+        return None
+    return fingerprint
+
+
+def _d4_after_failure(db, p, client):
+    """D4: after a planning failure, route consecutive failures into the
+    existing diagnosis / advisor / pause mechanisms. Counts today's
+    plan_failure events in the budget_precheck and model_call
+    categories only: transport failures have their own tested regime
+    (refunds + net/gross caps, R4 -- test_attempt_cap_bounds_transport_failures
+    expects 9 transport attempts to be allowed), and no_output is
+    already handled by the output fuse. At 3+ with zero productive
+    plans today, consults the advisor (best-effort) and pauses the
+    project for diagnosis. Never raises, and never overwrites a pause
+    another mechanism already set (e.g. the output fuse or an env block)."""
+    try:
+        current = db.execute("SELECT status FROM projects WHERE id=?", (p["id"],)).fetchone()
+        if current is None or current["status"] != "active":
+            return
+        row = db.execute("""SELECT count(*) FROM events WHERE project_id=?
+          AND stage='plan_failure' AND date(ts)=date('now')
+          AND (summary LIKE '%category=budget_precheck%'
+               OR summary LIKE '%category=model_call%')""", (p["id"],)).fetchone()
+        failures = row[0] if row else 0
+        if failures < 3:
+            return
+        prod = db.execute("SELECT plan_productive_today FROM projects WHERE id=?",
+                          (p["id"],)).fetchone()
+        if prod and (prod[0] or 0) > 0:
+            return
+        recent = db.execute("""SELECT summary FROM events WHERE project_id=?
+          AND stage='plan_failure' AND date(ts)=date('now')
+          ORDER BY id DESC LIMIT 3""", (p["id"],)).fetchall()
+        detail = "\n".join((r["summary"] or "")[:400] for r in recent)
+        advice, advisor_model = None, None
+        if client is not None:
+            try:
+                advice, advisor_model = consult_advisor(
+                    client,
+                    f"Project {p['id']} ({p['cwd']}) has {failures} consecutive planning "
+                    "failures today with no productive plan. Recent failures:\n" + detail +
+                    "\nWhat is the most likely cause and the next diagnostic step? "
+                    "Keep the answer short and concrete.")
+            except Exception:
+                advice, advisor_model = None, None
+        reason = (f"planning failures: {failures} consecutive planning failures today "
+                  "(no productive plan); advisor consulted; paused for diagnosis")
+        db.execute("""UPDATE projects SET status='paused',status_reason=?,fuse_reason=? WHERE id=?""",
+                   (reason, reason, p["id"]))
+        db.execute("INSERT INTO events(project_id,stage,summary) VALUES(?,?,?)",
+                   (p["id"], "plan_failures_paused",
+                    reason + (f"; advisor ({advisor_model}): {(advice or '')[:500]}" if advice else "; advisor gave no answer")))
+    except Exception as exc:
+        print("D4 consecutive-failure handling skipped:", error_summary(exc), flush=True)
 
 
 def plan(db,p):
@@ -2188,14 +2372,43 @@ def _plan(db,p):
     cwd = repo(p["cwd"])
     if changes(cwd):
         raise Failure("dirty project")
+    identical = _identical_budget_precheck(db, p, cwd)
+    if identical:
+        # D4: the identical budget precheck would necessarily fail again
+        # (same input, model and budget conditions; L2 spend can only
+        # have grown). Do not reserve an attempt; pause (budget class,
+        # so the autonomous day-cut resume can revive it when the
+        # budget recovers) instead of spinning every cycle.
+        reason = ("planning budget precheck would necessarily fail again "
+                  f"(identical input/model/budget; fingerprint={identical}): "
+                  "L2_BUDGET_EXCEEDED; paused until conditions change (planning_exhausted)")
+        db.execute("""UPDATE projects SET status='paused',status_reason=?,fuse_reason=? WHERE id=?""",
+                   (reason, reason, p["id"]))
+        db.execute("INSERT INTO events(project_id,stage,summary) VALUES(?,?,?)",
+                   (p["id"], "plan_precheck_skipped",
+                    f"identical budget precheck skipped (no attempt reserved): fingerprint={identical}; "
+                    "planning_exhausted until the budget recovers"))
+        return False
     allowed, attempt_id = reserve_plan_attempt(db, p["id"])
     if not allowed:
         return False
     outcome = {"kind": "transport"}
     attempt_ctx = {"model": CFG["planner_model"]}
+    # D2/D4: defined before the try so the failure handlers can always
+    # reference them (a failure before their first assignment inside the
+    # try must not mask the original error).
+    client = None
+    head = ""
+    baseline = None
     try:
         client = Clients(db,p)
         head = git(cwd,"rev-parse","HEAD").decode().strip()
+        path = Path(p["arch_path"])
+        if path.resolve().parent != cwd:
+            raise Failure("invalid architecture path")
+        files = sorted({Path(os.fsdecode(name)) for name in git(cwd,"ls-files","-z").split(b"\0") if name})
+        files = [file for file in files if file != Path(path.name)]
+        source_count = sum(file.suffix.lower() in SOURCE_SUFFIXES for file in files)
         baseline = p["last_audited_sha"]
         if baseline:
             try:
@@ -2203,15 +2416,24 @@ def _plan(db,p):
             except subprocess.CalledProcessError:
                 baseline = None
         if not baseline:
-            root = git(cwd,"rev-list","--max-parents=0",head).decode().splitlines()[-1]
-            baseline = "4b825dc642cb6eb9a060e54bf8d69288fbee4904" if root == head else root
-        diff = git(cwd,"diff",baseline,head,"--").decode(errors="replace")
-        path = Path(p["arch_path"])
-        if path.resolve().parent != cwd:
-            raise Failure("invalid architecture path")
-        files = sorted({Path(os.fsdecode(name)) for name in git(cwd,"ls-files","-z").split(b"\0") if name})
-        files = [file for file in files if file != Path(path.name)]
-        source_count = sum(file.suffix.lower() in SOURCE_SUFFIXES for file in files)
+            # D3: first-takeover mode. No audited baseline exists, so do
+            # NOT fabricate one and do NOT diff from the root commit.
+            # Use a bounded overview instead; last_audited_sha stays NULL
+            # until a plan actually completes (see the success path).
+            diff = first_takeover_overview(db, p, cwd, head, files, source_count)
+        else:
+            diff = git(cwd,"diff",baseline,head,"--").decode(errors="replace")
+            if len(diff) > MAX_PLAN_DIFF_BYTES:
+                # Incremental mode with oversized context: truncate, but
+                # never silently -- record what was omitted for audit.
+                total = len(diff)
+                kept = diff[:MAX_PLAN_DIFF_BYTES]
+                diff = (kept + f"\n[plan context truncated: kept {len(kept)} of {total} bytes "
+                        f"of diff {baseline[:12]}..{head[:12]}; full range available in git]")
+                db.execute("INSERT INTO events(project_id,stage,summary) VALUES(?,?,?)",
+                           (p["id"], "plan_context_truncated",
+                            f"planning diff truncated: kept {len(kept)} of {total} bytes "
+                            f"({baseline[:12]}..{head[:12]}); prompt used the truncated range only"))
         arch = None
         arch_reused = False
         if source_count >= 10:
@@ -2550,6 +2772,17 @@ def _plan(db,p):
         outcome["kind"] = "productive" if productive else "empty"
         return True
     except Failure as exc:
+        # D2: classify the failure and leave a classified evidence event.
+        category, kind = _classify_plan_failure(exc)
+        # Fingerprint the HEAD at failure time (fresh rev-parse): the
+        # arch refresh may have committed during this plan, so the
+        # `head` variable can be one commit stale -- and the D4 guard
+        # compares against the current HEAD at the next attempt.
+        try:
+            fp_head = git(cwd, "rev-parse", "HEAD").decode().strip()
+        except Exception:
+            fp_head = head
+        fingerprint = _plan_fingerprint(fp_head, baseline, attempt_ctx["model"])
         if str(exc) == "INVALID_SCHEMA":
             outcome["kind"] = "invalid"
             raw = getattr(exc, "raw", "") or ""
@@ -2559,7 +2792,7 @@ def _plan(db,p):
                        (p["id"], "plan_schema_error", attempt_ctx["model"],
                         f"attempt {attempt_id}: {validation}; raw (redacted, truncated): {redacted}"))
         else:
-            outcome["kind"] = "transport"
+            outcome["kind"] = kind
             if str(exc) == "PROXY_AUTH_ERROR":
                 # AUTONOMOUS-V1 §2 decision 6: a proxy failure on the
                 # planning path is an environment block, not a transport
@@ -2573,15 +2806,42 @@ def _plan(db,p):
                   status_reason='ENV_BLOCKED: proxy authentication failed (407) on planning path',
                   fuse_reason='ENV_BLOCKED: proxy authentication failed (407) on planning path'
                   WHERE id=?""", (p["id"],))
+        db.execute("INSERT INTO events(project_id,stage,model,summary) VALUES(?,?,?,?)",
+                   (p["id"], "plan_failure", attempt_ctx["model"],
+                    f"attempt {attempt_id}: category={category} fingerprint={fingerprint}; "
+                    f"failure (redacted): {redact(str(exc))[:500]}"))
         raise
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as exc:
         outcome["kind"] = "transport"
+        # D2: git failures are transport failures; leave the evidence.
+        # (Fresh HEAD, as above: the arch refresh may have committed.)
+        try:
+            fp_head = git(cwd, "rev-parse", "HEAD").decode().strip()
+        except Exception:
+            fp_head = head
+        fingerprint = _plan_fingerprint(fp_head, baseline, attempt_ctx["model"])
+        db.execute("INSERT INTO events(project_id,stage,model,summary) VALUES(?,?,?,?)",
+                   (p["id"], "plan_failure", attempt_ctx["model"],
+                    f"attempt {attempt_id}: category=transport fingerprint={fingerprint}; "
+                    f"failure (redacted): {redact(error_summary(exc))[:500]}"))
         raise
     finally:
         try:
             _record_plan_attempt(db, p["id"], attempt_id, outcome["kind"])
         except Exception as exc:
             print("plan outcome recording failed:", error_summary(exc), flush=True)
+        if outcome["kind"] == "empty":
+            # D2: a completed plan that produced no valid tasks is a
+            # no_output failure; leave the evidence (the output fuse
+            # still handles the streak/pause).
+            try:
+                db.execute("INSERT INTO events(project_id,stage,model,summary) VALUES(?,?,?,?)",
+                           (p["id"], "plan_failure", attempt_ctx["model"],
+                            f"attempt {attempt_id}: category=no_output; plan completed but produced no new tasks"))
+            except Exception as exc:
+                print("plan no-output event skipped:", error_summary(exc), flush=True)
+        if outcome["kind"] in ("budget", "transport", "invalid"):
+            _d4_after_failure(db, p, client)
         try:
             # P0-04 §3D: evaluate the fuse only now that the plan outcome
             # (productive or not) is recorded, so a productive plan is

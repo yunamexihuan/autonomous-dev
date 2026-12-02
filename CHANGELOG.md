@@ -1,5 +1,42 @@
 # CHANGELOG
 
+## v0.9-open — 2026-12-02 (D-batch: planning-quota governance fixes)
+
+- Synced from the private AUTONOMOUS backup v0.9 (base `local_runner`
+  `e6a7f36`, 1 commit past the first v0.9 base `9451b92`):
+  `9451b92` D-batch: D1 unified counters, D2 classified plan failures,
+  D3 first-takeover overview, D4 precheck guard, pre-release check;
+  `e6a7f36` Test: build the planted fake key at runtime in
+  `test_pre_release_check`.
+- Synced files: `runner.py`, `test_step4e.py`,
+  `test_d1_counting.py`, `test_d2_plan_failure_events.py`,
+  `test_d3_first_takeover.py`, `test_d4_planning_failures.py`,
+  `test_pre_release_check.py`, `scripts/pre-release-check.sh`,
+  `scripts/pre-release-allowlist.txt`.
+- D1 unified counters / D2 classified plan failures / D3 first-takeover
+  overview / D4 precheck guard: same fixes as the private v0.9 (see the
+  private CHANGELOG); independent acceptance tests `test_d1_counting`
+  3/3, `test_d2_plan_failure_events` 4/4, `test_d3_first_takeover` 3/3,
+  `test_d4_planning_failures` 3/3.
+- Pre-release check (new, `scripts/pre-release-check.sh` +
+  `scripts/pre-release-allowlist.txt`): public releases are now gated by
+  a deterministic, fail-closed scan of the actual to-be-pushed tree.
+  This sync was stopped once by that gate (fail-closed, nothing pushed):
+  4 secret-pattern hits — 2 prose quotations of the old fictional
+  fixture (`SECURITY.md:55`, `PUBLIC-RELEASE-NOTES.md:33`, now
+  `<redacted>`) and 2 literal fake keys in `test_pre_release_check`
+  (now assembled at runtime). The gate re-ran clean on the actual
+  to-be-pushed tree before this push (exact values 0, secret patterns 0
+  after allowlisting the fictional fixture, `config.json`
+  `ssk_machine_id` confirmed as the `YOUR_SSK_MACHINE_ID`
+  placeholder). Scan evidence kept in the sync report; no true values
+  are reproduced here.
+- Regression evidence: full suite 353/353 passed at base `e6a7f36`
+  (verified by the parent orchestrator before this sync; not re-run
+  inside this sync). A credible full-suite regression on the synced
+  tree itself is still pending suitable resource conditions, as noted
+  since v0.8.
+
 ## v0.8-open — 2026-12-02 (public research version sync)
 
 - Synced from the private AUTONOMOUS backup v0.8 (base `local_runner`

@@ -30,7 +30,7 @@ Content-level scan of the full snapshot (not filename checks alone):
 
 | Item | Handling in this public version |
 |---|---|
-| `test_p0_fixes.py:393` real-format `sk-…` test fixture | Replaced with the obvious placeholder `sk-test-redacted-0123456789abcdef`; the redaction test still exercises redaction. Original value not reproduced here. |
+| `test_p0_fixes.py:393` real-format `sk-…` test fixture | Replaced with the obvious placeholder `<redacted>`; the redaction test still exercises redaction. Original value not reproduced here. |
 | `config.json` `ssk_machine_id` (real InstaBox machine id) | Replaced with `YOUR_SSK_MACHINE_ID`. |
 | `knowledge/arch-review/execution-options.md` machine id | Replaced with `m_YOUR_SSK_MACHINE_ID`. |
 | `state/state-snapshot-20261201.json` (real project names + live queue aggregates) | Removed. Schema only (`state/schema.sql`); see `state/README.md`. |
